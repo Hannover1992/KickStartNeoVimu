@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# nvc -- Neovim fuer die Stellen aus einer Claude-Code-Antwort (KickStartNeoVim, 2026-12-11).
+# Aufruf im Claude-Code-Terminal:  ! nvc
+#   Schritt 1: neuer Windows-Terminal-Tab, Neovim startet in der Wurzel DIESER Lane (git toplevel des
+#              aktuellen Ordners) -> Projekt-Erkennung, LSP, Treesitter wie gewohnt.
+#   Schritt 2: liest die Zwischenablage (vorher die Antwort/Stellen markieren + kopieren) und laedt jede
+#              genannte Datei als Buffer, Cursor auf der Stelle. Alt+l/Alt+h = Dateien, ]q/[q = Stellen.
+#              Steht nichts Brauchbares in der Zwischenablage, startet nur Neovim.
+# Optional: nvc <ordner>
+dir="${1:-$PWD}"
+root="$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null)"
+[ -n "$root" ] && dir="$root"
+win="$(cygpath -w "$dir")"
+exec wt.exe -w 0 new-tab --title "nvim $(basename "$dir")" -d "$win" nvim -c "lua require('shared.clip_jump').on_start()"

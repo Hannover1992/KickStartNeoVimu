@@ -138,7 +138,9 @@ vim.keymap.set('n', '<leader>rdb', function()
 end, { desc = '[R]un [D]ocker [B]ackend build | docker compose build backend' })
 
 -- Docker Profile Picker: Liest Profile dynamisch aus docker-compose.yml (DCSRE only)
-vim.keymap.set('n', '<leader>rDp', function()
+-- rDp = normale Anzeige | rDP = Debug-Anzeige: BUILDKIT_PROGRESS/COMPOSE_PROGRESS=plain
+-- (jeder Build-Schritt mit voller Ausgabe statt ueberschriebener Fortschrittszeilen)
+local function docker_profile_picker(plain)
   if vim.g.project_name ~= 'DCSRE' then
     vim.notify('Docker Profile picker nur für DCSRE', vim.log.levels.WARN)
     return
@@ -179,15 +181,21 @@ vim.keymap.set('n', '<leader>rDp', function()
   end
 
   vim.ui.select(profiles, {
-    prompt = 'Docker Profile wählen:',
+    prompt = plain and 'Docker Profile wählen (Debug-Anzeige):' or 'Docker Profile wählen:',
     format_item = function(item) return item end,
   }, function(choice)
     if not choice then return end
     local Terminal = require('toggleterm.terminal').Terminal
+    local progress = plain and "$env:BUILDKIT_PROGRESS='plain'; $env:COMPOSE_PROGRESS='plain'; " or ''
     local cmd = 'powershell.exe -ExecutionPolicy Bypass -Command "'
+      .. progress
       .. 'Set-Location \'' .. vim.g.project_docker_root_windows .. '\'; '
       .. '.\\docker-up.ps1 -EnvFile \\"./.env.noproxy\\" -Profile ' .. choice .. ' -SkipTests; '
       .. 'if ($?) { notify \'Docker ' .. choice .. ' erfolgreich\' } else { notify \'Docker ' .. choice .. ' fehlgeschlagen\' }"'
+    if vim.fn.has('win32') == 0 then
+      -- WSL: bash wuerde $env/$? selbst ersetzen -> fuer PowerShell durchreichen
+      cmd = cmd:gsub('%$', '\\$')
+    end
     local docker = Terminal:new({
       cmd = cmd,
       direction = 'horizontal',
@@ -195,9 +203,14 @@ vim.keymap.set('n', '<leader>rDp', function()
       count = 22,
     })
     docker:toggle()
-    vim.notify('[DCSRE] Docker Profile: ' .. choice, vim.log.levels.INFO)
+    vim.notify('[DCSRE] Docker Profile: ' .. choice .. (plain and ' (Debug-Anzeige)' or ''), vim.log.levels.INFO)
   end)
-end, { desc = '[R]un [D]ocker [P]rofile | Picker (dynamisch aus docker-compose.yml)' })
+end
+
+vim.keymap.set('n', '<leader>rDp', function() docker_profile_picker(false) end,
+  { desc = '[R]un [D]ocker [p]rofile | Picker (dynamisch aus docker-compose.yml)' })
+vim.keymap.set('n', '<leader>rDP', function() docker_profile_picker(true) end,
+  { desc = '[R]un [D]ocker [P]rofile DEBUG | wie rDp, aber jeder Build-Schritt mit voller Ausgabe (progress=plain)' })
 
 -- Docker Service Picker: einzelnen Compose-Service starten (DCSRE only)
 -- Use-Case: Profil (z.B. dev-backend) laeuft schon, ein Service fehlt darin

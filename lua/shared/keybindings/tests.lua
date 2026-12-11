@@ -703,7 +703,7 @@ vim.keymap.set('n', '<leader>riR', function()
 
   local temp = tests_temp()
   if vim.fn.filereadable(temp .. '\\it-latest.trx') == 0 then
-    vim.notify('Kein TRX gefunden. Zuerst <leader>rim oder <leader>rid ausführen!', vim.log.levels.WARN)
+    vim.notify('Kein it-latest.trx. Zuerst <leader>riAr laufen lassen.', vim.log.levels.WARN)
     return
   end
 
@@ -725,6 +725,12 @@ $prevFailed = 9999
 
 Write-Host ""
 Write-Host "=== RETRY-MODUS: bis zu $($maxRounds) Runden ===" -ForegroundColor Cyan
+# Jede Runde ueberschreibt it-latest.trx -- das volle Ergebnis des Hauptlaufs vorher sichern
+if (Test-Path $trx) {
+    $bak = $trx -replace 'it-latest\.trx$', 'it-vor-retry.trx'
+    Copy-Item $trx $bak -Force
+    Write-Host "  Volles Ergebnis gesichert: $bak" -ForegroundColor DarkGray
+}
 
 for ($round = 1; $round -le $maxRounds; $round++) {
     if (-not (Test-Path $trx)) {
@@ -785,12 +791,12 @@ Write-Host "  Hint: <leader>riE = Failed anzeigen" -ForegroundColor DarkGray
         cmd = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "' .. script_path .. '"',
         direction = 'horizontal',
         close_on_exit = false,
-        count = 44,
+        count = 45, -- nicht 44: das ist das riAr-Terminal (riAm "t")
       })
       term:toggle()
       vim.notify('[DCSRE] Retry-Modus: bis zu ' .. max_rounds .. ' Runden (Threads aus xunit.runner.json)...', vim.log.levels.INFO)
   end)
-end, { desc = '[DEPRECATED -> rTR] [R]un [I]ntegration [R]etry | Flaky-Filter (liest it-latest.trx)' })
+end, { desc = '[R]un [I]ntegration [R]etry | Fehlschlaege aus riAr N Runden neu (--no-build, sichert it-vor-retry.trx)' })
 
 -- <leader>riC - Run Integration Clean (Docker nuke - PURE, kein dotnet build)
 -- Loescht: alle Container, alle Volumes, alle Images, kompletter Build-Cache.
@@ -837,7 +843,300 @@ vim.keymap.set('n', '<leader>riD', function()
 end, { desc = '[R]un [I]ntegration [D]elete | docker rmi dic-mock-server:integration-test (gezielt)' })
 
 -- <leader>riA - Run Integration All (Mock + DB, sequentiell 38T→8T, TRX merge → it-latest.trx)
-vim.keymap.set('n', '<leader>riA', function()
+-- ---------------------------------------------------------------------------
+-- Live-Zwischenbericht fuer riA
+--
+-- Die TRX-Datei schreibt dotnet test erst am ENDE einer Phase -- bei einem Lauf von
+-- 30+ Minuten sieht man Fehlschlaege also erst ganz zum Schluss. Die Konsole meldet sie
+-- aber sofort ("Failed <Name> [..]", danach "Error Message:" / "Stack Trace:").
+-- riA schreibt die Konsole darum zusaetzlich nach it-live.log (UTF-8); Neovim liest alle
+-- 5 s die neuen Zeilen, meldet jeden neuen Fehlschlag per Notify, und
+-- <leader>riAm baut daraus JEDERZEIT (auch mitten im Lauf) eine Quickfix-Liste:
+-- Sprung auf die Testzeile aus dem Stack-Trace, Text = erste Zeile der Fehlermeldung.
+
+local function win_to_local(p)
+  if not p or vim.fn.has('win32') == 1 then return p end
+  return (p:gsub('^(%a):[\\/]', function(d) return '/mnt/' .. d:lower() .. '/' end):gsub('\\', '/'))
+end
+
+local it_live = { path = nil, offset = 0, rest = '', failures = {}, passed = 0, cur = nil, phase = '', timer = nil, done = false }
+
+local function it_live_reset(path)
+  it_live.path, it_live.offset, it_live.rest = path, 0, ''
+  it_live.failures, it_live.passed, it_live.cur, it_live.phase, it_live.done = {}, 0, nil, '', false
+  it_live.dir, it_live.started = nil, nil
+end
+
+-- Neue Bytes ab dem letzten Stand lesen und zeilenweise auswerten
+local function it_live_read()
+  if not it_live.path then return end
+  local f = io.open(win_to_local(it_live.path), 'rb')
+  if not f then return end
+  -- Datei kleiner als unser Lesestand = neuer Lauf hat it-live.log neu angelegt.
+  -- Ohne diesen Check blieb der Monitor auf dem ALTEN Lauf stehen (gemessen 2026-12-03 LaneB:
+  -- riAm zeigte "PHASE 2: DB (57:23), 466 ok" vom Vorlauf, waehrend der neue in Phase 1 baute).
+  -- Ursache: riAr oeffnet den Monitor sofort und liest dabei noch das alte Log bis zum Ende;
+  -- danach schneidet das Skript die Datei ab und der Offset zeigt hinter das Dateiende.
+  local size = f:seek('end')
+  if size < it_live.offset then
+    local timer = it_live.timer
+    it_live_reset(it_live.path)
+    it_live.timer = timer
+  end
+  f:seek('set', it_live.offset)
+  local chunk = f:read('*a') or ''
+  it_live.offset = f:seek('cur')
+  f:close()
+  if chunk == '' then
+    -- Kein ENDE-Vermerk (abgebrochen, Fenster zu, aelteres Skript) und 15 Min still: als beendet werten
+    local st = vim.uv.fs_stat(win_to_local(it_live.path))
+    if st and os.time() - st.mtime.sec > 900 then it_live.done = true end
+    return
+  end
+
+  local text = it_live.rest .. chunk
+  local last_nl = text:match('.*()\n')
+  if not last_nl then it_live.rest = text; return end
+  it_live.rest = text:sub(last_nl + 1)
+
+  for line in text:sub(1, last_nl):gmatch('([^\n]*)\n') do
+    line = line:gsub('\r$', '')
+    local failed = line:match('^%s*Failed (%S+)')
+    local start_ts, start_dir = line:match('^=== START (%d+) (.-) ===$')
+    if start_ts then
+      it_live.started, it_live.dir = tonumber(start_ts), start_dir
+    elseif line:match('^=== ENDE') then
+      -- vom Skript selbst geschrieben: der Lauf ist durch (egal welche nvim-Instanz ihn startete)
+      it_live.done = true
+      it_live.cur = nil
+    elseif line:match('^=== PHASE') then
+      it_live.phase = line:match('^=== (.-) ===') or line
+      it_live.cur = nil
+    elseif failed then
+      it_live.cur = { name = failed, phase = it_live.phase, msg = {}, file = nil, lnum = nil, state = 'head' }
+      table.insert(it_live.failures, it_live.cur)
+    elseif line:match('^%s*Passed ') then
+      it_live.passed = it_live.passed + 1
+      it_live.cur = nil
+    elseif line:match('^%s*Skipped ') or line:match('^%s*Standard Output Messages:') then
+      it_live.cur = nil
+    elseif it_live.cur then
+      local c = it_live.cur
+      if line:match('^%s*Error Message:') then
+        c.state = 'msg'
+      elseif line:match('^%s*Stack Trace:') then
+        c.state = 'stack'
+      elseif c.state == 'msg' and #c.msg < 15 and vim.trim(line) ~= '' then
+        table.insert(c.msg, vim.trim(line))
+      elseif c.state == 'stack' and not c.file then
+        -- erster Frame im Testprojekt = die Testzeile
+        local path, lnum = line:match(' in (.+):line (%d+)')
+        if path and path:find('IntegrationTests', 1, true) then
+          c.file, c.lnum = win_to_local(path), tonumber(lnum)
+        end
+      end
+    end
+  end
+end
+
+-- Neue, fertig gelesene Fehlschlaege melden (fertig = es kam schon die naechste Ergebniszeile)
+local function it_live_announce(final)
+  for _, f in ipairs(it_live.failures) do
+    if not f.announced and (final or f ~= it_live.cur) then
+      f.announced = true
+      vim.notify(string.format('✗ %s\n%s\n(Stand: %d ok, %d failed -- <leader>riAm = Quickfix)',
+        f.name:gsub('^.*IntegrationTests%.', ''), f.msg[1] or '(keine Meldung)', it_live.passed, #it_live.failures),
+        vim.log.levels.WARN, { title = 'riA live ' .. f.phase, timeout = 8000 })
+    end
+  end
+end
+
+local function it_live_stop()
+  if it_live.timer then it_live.timer:stop(); it_live.timer:close(); it_live.timer = nil end
+  it_live_read()
+  it_live_announce(true)
+end
+
+-- Mitlesen starten (ohne Reset): von riAr beim Start, von riAm, wenn ein Lauf aus einer
+-- ANDEREN nvim-Instanz noch laeuft -- dann kommen die Meldungen auch hier an.
+local function it_live_watch()
+  if it_live.timer then return end
+  it_live.timer = vim.uv.new_timer()
+  it_live.timer:start(5000, 5000, vim.schedule_wrap(function()
+    it_live_read()
+    it_live_announce(false)
+    if it_live.done then
+      it_live_stop()
+      vim.notify(string.format('riA Live-Log: Lauf beendet -- %d ok, %d failed', it_live.passed, #it_live.failures),
+        #it_live.failures > 0 and vim.log.levels.WARN or vim.log.levels.INFO, { title = 'riA live' })
+    end
+  end))
+end
+
+local function it_live_start(path)
+  if it_live.timer then it_live.timer:stop(); it_live.timer:close(); it_live.timer = nil end
+  it_live_reset(path)
+  it_live_watch()
+end
+
+-- Quickfix-Eintraege aus den bisherigen Fehlschlaegen (Ort: Stack-Trace, sonst Methodensuche)
+local function it_live_items()
+  local items = {}
+  for _, f in ipairs(it_live.failures) do
+    if not f.file and not f.looked then
+      f.looked = true -- Suche nur einmal je Fehlschlag (Monitor aktualisiert alle 5 s)
+      -- kein Frame im Stack-Trace (z.B. Timeout/Fixture): Methode im Testprojekt suchen
+      local method = f.name:match('([%w_]+)%(') or f.name:match('([%w_]+)$')
+      local bw = vim.g.project_backend_windows
+      local dir = bw and win_to_local(bw .. '\\VDEK.DCSP.IntegrationTests')
+      if method and dir then
+        local r = vim.system({ 'rg', '-n', '-m', '1', '--no-heading', '-g', '*.cs',
+          '-e', '\\b' .. method .. '\\s*\\(', dir }, { text = true }):wait()
+        local file, lnum = (r.stdout or ''):match('^(.-):(%d+):')
+        if file then f.file, f.lnum = file, tonumber(lnum) end
+      end
+    end
+    table.insert(items, {
+      filename = f.file, lnum = f.lnum or 1,
+      text = string.format('[%s] %s | %s', f.phase:gsub('PHASE %d: ', ''), f.name:gsub('^.*IntegrationTests%.', ''),
+        table.concat(f.msg, ' '):sub(1, 300)),
+      valid = f.file ~= nil,
+    })
+  end
+  return items
+end
+
+local function it_live_status()
+  return it_live.done and 'beendet' or ('laeuft, ' .. (it_live.phase ~= '' and it_live.phase or 'Start'))
+end
+
+local function it_live_quickfix()
+  local items = it_live_items()
+  if #items == 0 then
+    vim.notify(string.format('riA (%s): bisher %d ok, 0 failed', it_live_status(), it_live.passed), vim.log.levels.INFO)
+    return
+  end
+  vim.fn.setqflist({}, ' ', { title = string.format('riA live (%s): %d failed, %d ok', it_live_status(), #items, it_live.passed), items = items })
+  vim.cmd('botright copen')
+end
+
+-- Monitor-Fenster: schwebt rechts oben, aktualisiert sich alle 5 s, solange es offen ist.
+-- <CR> auf einem Fehlschlag = hinspringen, Q = Quickfix, t = Test-Terminal zeigen, q/Esc = zu.
+local it_mon = { win = nil, buf = nil, timer = nil, rows = {} }
+
+local function it_mon_close()
+  if it_mon.timer then it_mon.timer:stop(); it_mon.timer:close(); it_mon.timer = nil end
+  if it_mon.win and vim.api.nvim_win_is_valid(it_mon.win) then vim.api.nvim_win_close(it_mon.win, true) end
+  it_mon.win = nil
+end
+
+local function it_mon_render()
+  if not (it_mon.buf and vim.api.nvim_buf_is_valid(it_mon.buf)) then return end
+  it_live_read()
+  local items = it_live_items()
+  local lines, rows = {}, {}
+  local elapsed = it_live.started and os.time() - it_live.started or nil
+  table.insert(lines, string.format(' %s  %s%s', it_live.done and '■' or '●', it_live_status(),
+    elapsed and string.format('  (%02d:%02d)', math.floor(elapsed / 60), elapsed % 60) or ''))
+  if it_live.dir then table.insert(lines, ' ' .. it_live.dir:gsub('^.*Code2[\\/]', ''):gsub('[\\/]Sources.*$', '')) end
+  table.insert(lines, string.format(' ✓ %d ok    ✗ %d failed', it_live.passed, #items))
+  table.insert(lines, string.rep('─', 60))
+  if #items == 0 then
+    table.insert(lines, ' (noch keine Fehlschlaege)')
+  else
+    for _, it in ipairs(items) do
+      table.insert(lines, ' ✗ ' .. it.text:gsub('\n', ' '))
+      rows[#lines] = it
+    end
+  end
+  table.insert(lines, string.rep('─', 60))
+  table.insert(lines, ' <CR> hinspringen  Q Quickfix  t Terminal  q zu')
+  it_mon.rows = rows
+  vim.bo[it_mon.buf].modifiable = true
+  vim.api.nvim_buf_set_lines(it_mon.buf, 0, -1, false, lines)
+  vim.bo[it_mon.buf].modifiable = false
+  if it_mon.win and vim.api.nvim_win_is_valid(it_mon.win) then
+    vim.api.nvim_win_set_height(it_mon.win, math.min(#lines, math.floor(vim.o.lines * 0.6)))
+  end
+end
+
+local function it_mon_open(focus)
+  focus = focus ~= false
+  if it_mon.win and vim.api.nvim_win_is_valid(it_mon.win) then
+    if focus then vim.api.nvim_set_current_win(it_mon.win) end
+    return
+  end
+  it_mon.buf = vim.api.nvim_create_buf(false, true)
+  vim.bo[it_mon.buf].bufhidden = 'wipe'
+  local width = math.min(110, math.floor(vim.o.columns * 0.6))
+  it_mon.win = vim.api.nvim_open_win(it_mon.buf, focus, {
+    relative = 'editor', anchor = 'NE', row = 1, col = vim.o.columns - 1, width = width, height = 6,
+    style = 'minimal', border = 'rounded', title = ' riA Monitor ', title_pos = 'center',
+  })
+  vim.wo[it_mon.win].wrap = false
+  vim.wo[it_mon.win].cursorline = true
+  local o = { buffer = it_mon.buf, nowait = true, silent = true }
+  vim.keymap.set('n', 'q', it_mon_close, o)
+  vim.keymap.set('n', '<Esc>', it_mon_close, o)
+  vim.keymap.set('n', 'Q', function() it_mon_close(); it_live_quickfix() end, o)
+  vim.keymap.set('n', 't', function()
+    it_mon_close()
+    if it_live.term then it_live.term:toggle() else vim.notify('Test-Terminal laeuft in einer anderen nvim-Instanz', vim.log.levels.INFO) end
+  end, o)
+  vim.keymap.set('n', '<CR>', function()
+    local it = it_mon.rows[vim.api.nvim_win_get_cursor(0)[1]]
+    if not it then return end
+    if not it.filename then
+      vim.notify('Ort nicht gefunden -- Fehlermeldung siehe Zeile', vim.log.levels.WARN)
+      return
+    end
+    it_mon_close()
+    vim.cmd('edit ' .. vim.fn.fnameescape(it.filename))
+    pcall(vim.api.nvim_win_set_cursor, 0, { it.lnum, 0 })
+  end, o)
+  vim.api.nvim_create_autocmd('BufWipeout', { buffer = it_mon.buf, once = true, callback = function()
+    if it_mon.timer then it_mon.timer:stop(); it_mon.timer:close(); it_mon.timer = nil end
+    it_mon.win = nil
+  end })
+  it_mon_render()
+  it_mon.timer = vim.uv.new_timer()
+  it_mon.timer:start(5000, 5000, vim.schedule_wrap(it_mon_render))
+end
+
+vim.keymap.set('n', '<leader>riAm', function()
+  local path = it_live.path or (tests_temp() .. '\\it-live.log')
+  if not it_live.timer then
+    -- kein Lauf aus DIESER Sitzung (andere nvim-Instanz, Neustart): Datei komplett neu lesen
+    it_live_reset(path)
+  end
+  it_live_read()
+  if vim.fn.filereadable(win_to_local(path)) == 0 then
+    vim.notify('Noch kein Live-Log (' .. path .. ') -- erst <leader>riAr starten', vim.log.levels.WARN)
+    return
+  end
+  if not it_live.done and not it_live.timer then
+    -- Lauf noch aktiv, aber woanders gestartet: ab jetzt hier mitlesen. Bisherige
+    -- Fehlschlaege stehen gleich im Monitor -- nicht noch einmal einzeln melden.
+    for _, f in ipairs(it_live.failures) do f.announced = true end
+    it_live_watch()
+  end
+  it_mon_open()
+end, { desc = '[R]un [I]ntegration [A]ll [m]onitor: Live-Fenster (alle 5 s) mit Stand + Fehlschlaegen, <CR> springt hin' })
+
+vim.keymap.set('n', '<leader>riAt', function()
+  local term = it_live.term
+  if not term then
+    local ok, t = pcall(function() return require('toggleterm.terminal').get(44, true) end)
+    term = ok and t or nil
+  end
+  if term then
+    term:toggle()
+  else
+    vim.notify('Kein riA-Terminal in dieser nvim-Instanz (Lauf woanders gestartet?) -- <leader>riAm zeigt den Stand', vim.log.levels.INFO)
+  end
+end, { desc = '[R]un [I]ntegration [A]ll [t]erminal: Test-Terminal (Nr. 44) unten auf/zu' })
+
+vim.keymap.set('n', '<leader>riAr', function()
   if vim.g.project_name ~= 'DCSRE' then
     vim.notify('riA nur fuer DCSRE', vim.log.levels.WARN)
     return
@@ -846,14 +1145,42 @@ vim.keymap.set('n', '<leader>riA', function()
   local temp = tests_temp()
   local it_trx   = temp .. '\\it-latest.trx'
   local db_trx   = temp .. '\\it-db.trx'
+  local live_log = temp .. '\\it-live.log'
   local test_dir = vim.g.project_backend_windows .. '\\VDEK.DCSP.IntegrationTests'
   local script_path = temp .. '\\run-it-all.ps1'
+
+  -- Threads per Zaehler: 12<leader>riAr = beide Phasen mit 12 parallelen Threads.
+  -- Ohne Zaehler gilt maxParallelThreads aus der xunit.runner.json der Lane (DCSRE: 8).
+  -- Warum nicht die json aendern (wie set_xunit_threads)? Sie ist eingecheckt (Lane waere
+  -- dirty) und wird beim Build nach bin kopiert, riAr laeuft aber --no-build. Stattdessen
+  -- RunSettings inline: "-- xUnit.MaxParallelThreads=N" schlaegt die json.
+  -- Gemessen 2026-12-03 LaneB (xunit.runner.visualstudio 3.1.5): Ausgabe
+  -- "parallel test collections = on [12 threads]" trotz json=8.
+  local threads = vim.v.count > 0 and vim.v.count or nil
+  local xa = threads and ("'--','xUnit.MaxParallelThreads=" .. threads .. "'") or ''
 
   local script = string.format([[$ErrorActionPreference = "Continue"
 $trx   = "%s"
 $dbTrx = "%s"
 $dir   = "%s"
+$live  = "%s"
+$xa    = @(%s)
 $start = Get-Date
+
+# Live-Log fuer <leader>riAm: jede Konsolenzeile zusaetzlich nach $live (UTF-8, sofort geschrieben)
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$sw = [System.IO.StreamWriter]::new($live, $false, [System.Text.UTF8Encoding]::new($false))
+$sw.AutoFlush = $true
+$sw.WriteLine("=== START " + [DateTimeOffset]::Now.ToUnixTimeSeconds() + " $dir ===")
+function Live {
+    process {
+        $l = "$_"
+        $sw.WriteLine($l)
+        if ($l -match '^\s*Failed ') { Write-Host $l -ForegroundColor Red }
+        elseif ($l -match '^\s*Passed ') { Write-Host $l -ForegroundColor DarkGreen }
+        else { Write-Host $l }
+    }
+}
 
 Write-Host ""
 Write-Host "========================================" -ForegroundColor Cyan
@@ -865,7 +1192,8 @@ Write-Host "========================================" -ForegroundColor Cyan
 Write-Host ""
 Write-Host "=== PHASE 1: DicMockServer ===" -ForegroundColor Yellow
 if (Test-Path $trx) { Remove-Item $trx -Force }
-dotnet test "$dir" --no-build --no-restore --filter "FullyQualifiedName~IntegrationTests&FullyQualifiedName~DicMockServer" --logger "console;verbosity=detailed" --logger "trx;LogFileName=$trx" --verbosity detailed
+$sw.WriteLine("=== PHASE 1: Mock ===")
+dotnet test "$dir" --no-build --no-restore --filter "FullyQualifiedName~IntegrationTests&FullyQualifiedName~DicMockServer" --logger "console;verbosity=detailed" --logger "trx;LogFileName=$trx" --verbosity detailed $xa 2>&1 | Live
 if (Test-Path $trx) {
     [xml]$r = Get-Content $trx
     $p = @($r.TestRun.Results.UnitTestResult | Where-Object { $_.outcome -eq 'Passed' }).Count
@@ -878,7 +1206,10 @@ if (Test-Path $trx) {
 Write-Host ""
 Write-Host "=== PHASE 2: DB Tests ===" -ForegroundColor Yellow
 if (Test-Path $dbTrx) { Remove-Item $dbTrx -Force }
-dotnet test "$dir" --no-build --no-restore --filter "FullyQualifiedName~IntegrationTests&FullyQualifiedName!~DicMockServer" --logger "console;verbosity=detailed" --logger "trx;LogFileName=$dbTrx" --verbosity detailed
+$sw.WriteLine("=== PHASE 2: DB ===")
+dotnet test "$dir" --no-build --no-restore --filter "FullyQualifiedName~IntegrationTests&FullyQualifiedName!~DicMockServer" --logger "console;verbosity=detailed" --logger "trx;LogFileName=$dbTrx" --verbosity detailed $xa 2>&1 | Live
+$sw.WriteLine("=== ENDE ===")
+$sw.Close()
 if (Test-Path $dbTrx) {
     [xml]$r = Get-Content $dbTrx
     $p = @($r.TestRun.Results.UnitTestResult | Where-Object { $_.outcome -eq 'Passed' }).Count
@@ -920,11 +1251,11 @@ if (Test-Path $trx) {
     $c = if ($f -gt 0) { 'Red' } else { 'Green' }
     Write-Host ("  TOTAL: PASSED={0}  FAILED={1}  SKIPPED={2}" -f $p, $f, $s) -ForegroundColor $c
     if ($f -gt 0) {
-        Write-Host "  Hint: <leader>riE = Failed re-run" -ForegroundColor DarkGray
+        Write-Host "  Hint: <leader>riAm = Quickfix, <leader>riE/riR = Failed waehlen/wiederholen" -ForegroundColor DarkGray
     }
 }
 Write-Host "========================================" -ForegroundColor Cyan
-]], it_trx, db_trx, test_dir)
+]], it_trx, db_trx, test_dir, live_log, xa)
 
   local file = io.open(script_path, 'w')
   if file then file:write(script); file:close() end
@@ -940,6 +1271,7 @@ Write-Host "========================================" -ForegroundColor Cyan
     count = 44,
     on_exit = function()
       vim.schedule(function()
+        it_live_stop()
         local elapsed = os.time() - start_ts
         local mm = math.floor(elapsed / 60)
         local ss = elapsed % 60
@@ -1000,9 +1332,16 @@ Write-Host "========================================" -ForegroundColor Cyan
       end)
     end,
   })
-  test:toggle()
-  vim.notify('[DCSRE] riA: Alle Integration Tests (Mock → DB → merge)...', vim.log.levels.INFO)
-end, { desc = '[R]un [I]ntegration [A]ll | DCSRE: Mock(38T) + DB(8T) sequentiell → it-latest.trx → riE' })
+  -- Im Hintergrund starten statt im Split: blockiert kein Fenster. Ansehen ueber
+  -- <leader>riAm (Monitor, dort t = Terminal) oder <leader>st.
+  -- Altes Log weg, damit der Monitor nicht kurz den Vorlauf anzeigt.
+  os.remove(win_to_local(live_log))
+  it_live_start(live_log)
+  it_live.term = test
+  test:spawn()
+  vim.schedule(function() it_mon_open(false) end) -- ohne Fokus: man arbeitet weiter, riAm holt ihn
+  vim.notify('[DCSRE] riA: Alle Integration Tests (Mock → DB → merge), Threads: ' .. (threads or 'aus xunit.runner.json') .. '\nFehlschlaege kommen sofort als Meldung, <leader>riAm = Zwischenbericht als Quickfix', vim.log.levels.INFO)
+end, { desc = '[R]un [I]ntegration [A]ll [r]un | Mock + DB im Hintergrund, Zaehler = Threads (12<leader>riAr), sonst xunit.runner.json' })
 
 -- <leader>riE - Run Integration Error (failed tests) (Telescope picker, Tab=multi-select, Enter=re-run)
 vim.keymap.set('n', '<leader>riE', function()
@@ -1013,7 +1352,7 @@ vim.keymap.set('n', '<leader>riE', function()
 
   local temp = tests_temp()
   if vim.fn.filereadable(temp .. '\\it-latest.trx') == 0 then
-    vim.notify('No TRX results found. Run <leader>rim or <leader>rid first!', vim.log.levels.WARN)
+    vim.notify('Kein it-latest.trx. Zuerst <leader>riAr laufen lassen.', vim.log.levels.WARN)
     return
   end
 
@@ -1026,7 +1365,7 @@ vim.keymap.set('n', '<leader>riE', function()
   end
 
   telescope_test_picker('Failed Integration Tests (' .. #failed .. ') | Tab=select, Enter=re-run', failed)
-end, { desc = '[DEPRECATED -> rTF] [R]un [I]ntegration [E]rror (failed) | Telescope picker (liest it-latest.trx)' })
+end, { desc = '[R]un [I]ntegration [E]rror | Fehlschlaege aus riAr (it-latest.trx): Tab=Auswahl, Enter=nur die neu starten' })
 
 -- <leader>riF - Run Integration Files (Telescope picker for test files, Tab=multi-select, Enter=run)
 vim.keymap.set('n', '<leader>riF', function()
@@ -1403,14 +1742,15 @@ end, { desc = '[R]un [I]ntegration [f]ind test | Picker ueber ALLE [Fact]/[Theor
 
 -- ============================================================================
 -- Dirty Tests: sDti / sDtI / sDtu / sDtU — nur Tests aus Dateien, die gegen die Base geaendert sind
--- (dieselbe Liste wie <leader>sDo: shared.dirty, Profil fest 'Backend', nur committete Aenderungen).
+-- (shared.dirty wie <leader>sDo, Profil fest 'Backend', aber MIT Uncommittetem: frisch geschriebene
+-- Tests sind meist noch nicht committet -- sonst meldete sDti in LaneC "0 Dateien").
 -- Zwei Welten: Integration (VDEK.DCSP.IntegrationTests) und Unit (*.UnitTests-Projekte).
 -- ============================================================================
 
 -- Dirty-Test-Dateien einer Welt. kind = 'integration' | 'unit'
 -- -> items { abs, root_fwd } | nil, base, total_dirty_backend_files
 local function dirty_test_files(kind)
-  local files, base = require('shared.dirty').get_dirty_files('Backend')
+  local files, base = require('shared.dirty').get_dirty_files('Backend', true)
   if not files then return nil, base, 0 end
   local out = {}
   for _, abs in ipairs(files) do
@@ -1438,7 +1778,7 @@ local function dirty_tests(kind, run_all)
   if not files then return end
   local label = kind == 'integration' and 'Integration' or 'Unit'
   if #files == 0 then
-    vim.notify(string.format('0 geaenderte %s-Test-Dateien gegen %s (%d dirty Backend-Dateien insgesamt; nur committete Aenderungen zaehlen)',
+    vim.notify(string.format('0 geaenderte %s-Test-Dateien gegen %s (%d dirty Backend-Dateien insgesamt, inkl. uncommittet)',
       label, base, total), vim.log.levels.INFO)
     return
   end
@@ -1678,6 +2018,465 @@ vim.keymap.set('n', '<leader>sDte', function() dirty_e2e(false) end,
   { desc = '[S]earch [D]irty [T]ests [e]2e | Picker: Szenarien der Branch-Story (Tab=mehrere)' })
 vim.keymap.set('n', '<leader>sDtE', function() dirty_e2e(true) end,
   { desc = '[S]earch [D]irty [T]ests [E]2E ALL | alle Szenarien der Branch-Story sofort starten' })
+
+-- ---------------------------------------------------------------------------
+-- Ticket-E2E: sDtt / sDtT — NUR die Szenarien, die die Commits eines Tickets geaendert haben
+--
+-- sDte/sDtE gehen ueber den Story-Tag auf Feature-Ebene und treffen damit ganze
+-- Sammel-Dateien. Hier ist die Bruecke die Commit-Serie (wie sDH):
+--
+--   DCSRE-nnn  ->  alle Commits mit der Nummer im eigenen Stand  ->  deren .feature-Dateien
+--             ->  git blame: welche Zeilen stammen heute noch aus diesen Commits
+--             ->  das Szenario (inkl. Tags + Beispiele), in dem die Zeile steht
+--
+-- Leere Eingabe = Tickets des Branches; dann zaehlen auch uncommittete Aenderungen
+-- an .feature-Dateien mit. Geaenderter Hintergrund = alle Szenarien der Datei.
+-- Geaenderte Steps/Seitenobjekte/Mocks lassen sich keinem Szenario zuordnen -- sie
+-- werden nur gezaehlt und gemeldet.
+
+-- Gemeinsamer Parser (sDtt/sDtT und sDtEe/sDtEE): .feature-Zeilen -> Bloecke
+-- (Kopf, Hintergrund, Szenarien -- jeweils ab der ersten Tag-Zeile davor) + Tags der Feature-Ebene.
+local function feature_blocks(lines)
+  local blocks, tag_start, feature_tags = {}, nil, {}
+  for i, raw in ipairs(lines) do
+    local line = raw:gsub('^[ \t]+', ''):gsub('[\r ]+$', '')
+    if line:match('^@') then
+      tag_start = tag_start or i
+    elseif line:match('^Szenario') or line:match('^Scenario') then
+      table.insert(blocks, { kind = 'scenario', start = tag_start or i, line = i,
+        name = line:gsub('^[%a%s]+:%s*', ''),
+        -- erster Tag ueber dem Szenario = Xray-Test-Ticket (wie e2e_scenarios_for)
+        test_id = tag_start and table.concat(vim.list_slice(lines, tag_start, i - 1), ' '):match('@(DCSRE?%-%d+)') or '?' })
+      tag_start = nil
+    elseif line:match('^Hintergrund') or line:match('^Grundlage') or line:match('^Background') then
+      table.insert(blocks, { kind = 'background', start = i })
+      tag_start = nil
+    elseif line:match('^Funktionalit') or line:match('^Feature:') or line:match('^Regel') or line:match('^Rule:') then
+      if tag_start and (line:match('^Funktionalit') or line:match('^Feature:')) then
+        for t in table.concat(vim.list_slice(lines, tag_start, i - 1), ' '):gmatch('@(DCSRE?%-%d+)') do
+          table.insert(feature_tags, t)
+        end
+      end
+      table.insert(blocks, { kind = 'header', start = tag_start or i })
+      tag_start = nil
+    elseif line ~= '' and not line:match('^#') then
+      tag_start = nil
+    end
+  end
+  for k, b in ipairs(blocks) do
+    b.stop = blocks[k + 1] and blocks[k + 1].start - 1 or #lines
+  end
+  return blocks, feature_tags
+end
+
+-- Szenarien, in deren Block eine markierte Zeile liegt. why[lnum] = Herkunftstext.
+-- Leer- und Kommentarzeilen zaehlen nicht: eine eingefuegte Leerzeile zwischen zwei
+-- Szenarien wuerde sonst das VORHERIGE (unveraenderte) Szenario mit erfassen.
+-- Geaenderter Hintergrund = alle Szenarien der Datei.
+local function scenarios_hit(abs, e2e_rel, lines, why)
+  local blocks = feature_blocks(lines)
+  local background_hit
+  for _, b in ipairs(blocks) do
+    for i = b.start, b.stop do
+      local t = vim.trim(lines[i] or '')
+      if why[i] and t ~= '' and not t:match('^#') then b.why = why[i]; break end
+    end
+    if b.kind == 'background' and b.why then background_hit = b.why end
+  end
+  local out = {}
+  for _, b in ipairs(blocks) do
+    if b.kind == 'scenario' and (b.why or background_hit) then
+      table.insert(out, {
+        test_id = b.test_id, name = b.name, rel = e2e_rel, file = abs, line = b.line,
+        why = b.why or ('Hintergrund ' .. background_hit),
+      })
+    end
+  end
+  return out
+end
+
+local function ticket_e2e_scenarios(tickets, with_uncommitted)
+  local cwd = vim.fn.getcwd()
+  local base = vim.g.project_git_base or 'origin/develop'
+  local function git(args)
+    local r = vim.system(vim.list_extend({ 'git', '-C', cwd, '-c', 'core.quotepath=false' }, args), { text = true }):wait()
+    return r.code == 0 and (r.stdout or '') or nil
+  end
+
+  -- eine git-log-Abfrage, mehrere --grep sind ODER-verknuepft
+  local grep = {}
+  for _, t in ipairs(tickets) do
+    table.insert(grep, '--grep=' .. t .. '([^0-9]|$)') -- DCSRE-12 trifft nicht DCSRE-120
+  end
+  local function log(range)
+    return git(vim.list_extend(vim.list_extend(range, { '--no-merges', '-E', '-i', '--format=%H%x09%h' }), grep))
+  end
+  local out = log({ 'log', 'HEAD', base }) or log({ 'log', 'HEAD' })
+  if not out then
+    vim.notify('git log fehlgeschlagen', vim.log.levels.ERROR)
+    return nil
+  end
+
+  local short_of, n_commits, outside = {}, 0, 0
+  for line in out:gmatch('[^\n]+') do
+    local sha, short = line:match('^(%x+)\t(%x+)$')
+    if sha then
+      if vim.system({ 'git', '-C', cwd, 'merge-base', '--is-ancestor', sha, 'HEAD' }):wait().code == 0 then
+        short_of[sha] = short
+        n_commits = n_commits + 1
+      else
+        outside = outside + 1
+      end
+    end
+  end
+
+  -- Dateien sammeln: .feature getrennt von sonstigen E2E-Dateien (Steps, Seitenobjekte, Mocks)
+  local features, seen, other = {}, {}, {}
+  local function add_file(rel)
+    local low = rel:lower()
+    if not low:find('cypress/', 1, true) or low:find('/screenshots/', 1, true) then return end
+    if seen[rel] or vim.fn.filereadable(cwd .. '/' .. rel) == 0 then return end
+    seen[rel] = true
+    if low:match('%.feature$') then table.insert(features, rel) else table.insert(other, rel) end
+  end
+  for sha in pairs(short_of) do
+    for rel in (git({ 'show', '--name-only', '--format=', sha }) or ''):gmatch('[^\n]+') do add_file(rel) end
+  end
+  local untracked = {}
+  if with_uncommitted then
+    for rel in (git({ 'diff', '--name-only', 'HEAD' }) or ''):gmatch('[^\n]+') do add_file(rel) end
+    for rel in (git({ 'ls-files', '--others', '--exclude-standard' }) or ''):gmatch('[^\n]+') do
+      untracked[rel] = true
+      add_file(rel)
+    end
+  end
+
+  local ZERO = string.rep('0', 40)
+  local entries = {}
+  for _, rel in ipairs(features) do
+    local e2e_rel = rel:match('[Cc]ypress/e2e/(.+)$')
+    local abs = vim.fn.fnamemodify(cwd .. '/' .. rel, ':p')
+    local lines = vim.fn.readfile(abs)
+    -- Zeile -> Herkunft ('a1b2c3d' oder 'uncommittet'), nur fuer Ticket- bzw. eigene Zeilen
+    local why = {}
+    if untracked[rel] then
+      for i = 1, #lines do why[i] = 'neu' end
+    else
+      local blame = git({ 'blame', '--porcelain', '--', rel }) or ''
+      for bl in blame:gmatch('[^\n]+') do
+        local sha, final = bl:match('^(%x+) %d+ (%d+)')
+        if sha and #sha == 40 then
+          if short_of[sha] then
+            why[tonumber(final)] = short_of[sha]
+          elseif with_uncommitted and sha == ZERO then
+            why[tonumber(final)] = 'uncommittet'
+          end
+        end
+      end
+    end
+
+    if e2e_rel and next(why) then
+      vim.list_extend(entries, scenarios_hit(abs, e2e_rel, lines, why))
+    end
+  end
+
+  table.sort(entries, function(a, b)
+    if a.rel ~= b.rel then return a.rel < b.rel end
+    return a.line < b.line
+  end)
+  return entries, { commits = n_commits, outside = outside, features = #features, other = other }
+end
+
+local function ticket_e2e(run_all)
+  if vim.g.project_name ~= 'DCSRE' then
+    vim.notify('Ticket-E2E only for DCSRE', vim.log.levels.WARN)
+    return
+  end
+  vim.ui.input({ prompt = 'E2E fuer Ticket (z.B. 368 oder DCSRE-368, leer = Branch-Tickets + uncommittet): ' }, function(inp)
+    if inp == nil then return end
+    local tickets, with_uncommitted = {}, false
+    for nr in inp:gmatch('(%d+)') do table.insert(tickets, 'DCSRE-' .. nr) end
+    if #tickets == 0 then
+      tickets, with_uncommitted = branch_tickets(), true
+      if #tickets == 0 then
+        vim.notify('Keine DCSRE-Nummer in Branchname oder Commit-Betreffs -- Nummer eingeben', vim.log.levels.WARN)
+        return
+      end
+    end
+    local label = table.concat(tickets, ', ')
+
+    local entries, info = ticket_e2e_scenarios(tickets, with_uncommitted)
+    if not entries then return end
+
+    local notes = {}
+    if info.outside > 0 then
+      table.insert(notes, string.format('%d Commit(s) nur in der Base, nicht in deinem Stand', info.outside))
+    end
+    if #info.other > 0 then
+      local names = {}
+      for i = 1, math.min(#info.other, 6) do names[i] = vim.fn.fnamemodify(info.other[i], ':t') end
+      table.insert(notes, string.format('Ausserdem %d geaenderte E2E-Datei(en) ohne Szenario-Zuordnung\n(Steps/Seitenobjekte/Mocks -- wirken evtl. auf weitere Szenarien):\n  %s%s',
+        #info.other, table.concat(names, ', '), #info.other > 6 and ', ...' or ''))
+    end
+
+    if #entries == 0 then
+      vim.notify(string.format('%s: %d Commit(s)%s, aber kein geaendertes Szenario in .feature-Dateien.%s',
+        label, info.commits, with_uncommitted and ' + uncommittet' or '',
+        #notes > 0 and ('\n' .. table.concat(notes, '\n')) or ''), vim.log.levels.WARN, { timeout = 12000 })
+      return
+    end
+    if #notes > 0 then
+      vim.notify(table.concat(notes, '\n'), vim.log.levels.INFO, { timeout = 10000 })
+    end
+
+    local untagged = 0
+    for _, e in ipairs(entries) do
+      if e.test_id == '?' then untagged = untagged + 1 end
+    end
+    if untagged > 0 then
+      vim.notify(string.format('%d Szenario(s) ohne Test-Ticket-Tag -- per Tag nicht startbar (im Picker mit ? markiert)', untagged),
+        vim.log.levels.WARN, { timeout = 8000 })
+    end
+
+    if run_all then
+      run_e2e_entries(entries, label .. ' geaendert')
+    else
+      pick_and_run_tests(
+        string.format('E2E geaendert durch %s — %d Szenario(en), %d Commit(s) | Tab=mehrere, Enter=starten',
+          label, #entries, info.commits),
+        entries,
+        function(sel) run_e2e_entries(sel, label .. ' geaendert') end,
+        function(e)
+          return {
+            value = e,
+            display = string.format('%-12s %s    (%s)  [%s]', e.test_id, e.name, e.rel, e.why),
+            ordinal = e.test_id .. ' ' .. e.name .. ' ' .. e.rel,
+          }
+        end)
+    end
+  end)
+end
+
+vim.keymap.set('n', '<leader>sDtt', function() ticket_e2e(false) end,
+  { desc = '[S]earch [D]irty [T]ests [t]icket-E2E | Picker: nur Szenarien, die die Commits von DCSRE-nr geaendert haben' })
+vim.keymap.set('n', '<leader>sDtT', function() ticket_e2e(true) end,
+  { desc = '[S]earch [D]irty [T]ests [T]icket-E2E ALL | alle von DCSRE-nr geaenderten Szenarien sofort starten' })
+
+-- ---------------------------------------------------------------------------
+-- Dirty-E2E aus den DATEIEN: sDtEe (nur dirty) / sDtEE (dirty + Familie)
+--
+-- Wurzel sind die geaenderten Cypress-Dateien vs Merge-Base (committet + uncommittet +
+-- neu), nicht der Branchname -- so klappt es auch bei Bugfix-Tickets, die nirgends
+-- als Tag stehen.
+--
+--   direkt:   geaenderte Zeilen in .feature  ->  das Szenario drumherum
+--   indirekt: geaenderte Steps/Seitenobjekte/Factories/Mocks  ->  wer importiert sie
+--             (bis 3 Ebenen)  ->  Step-Ordner X/  ->  Szenarien aus X.feature
+--   Familie:  Story-Tags (Feature-Ebene) aller betroffenen .feature  ->  alle Szenarien
+--             der Dateien mit diesen Story-Tags (wie sDtE, aber Tickets aus den Dateien)
+--
+-- Ein Hilfsdatei-Diff zaehlt nur, wenn er bestehende Zeilen AENDERT (+ und -):
+-- reines Hinzufuegen (neue Funktion) oder reines Entfernen aendert nichts fuer
+-- bestehende Nutzer -- sonst wuerde z.B. ids.ts jedes Szenario mitziehen.
+
+local function dirty_cypress_scenarios(with_family)
+  local cwd = vim.fn.getcwd()
+  local base = vim.g.project_git_base or 'origin/develop'
+  local cypress_root = cwd .. '/Sources/Tests/Cypress'
+  local function git(args)
+    local r = vim.system(vim.list_extend({ 'git', '-C', cwd, '-c', 'core.quotepath=false' }, args), { text = true }):wait()
+    return r.code == 0 and (r.stdout or '') or nil
+  end
+  local function e2e_rel_of(path)
+    local r = path:gsub('\\', '/'):match('[Cc]ypress/e2e/(.+)$')
+    return r
+  end
+
+  local mb = vim.trim(git({ 'merge-base', base, 'HEAD' }) or '')
+  if mb == '' then
+    vim.notify('Keine Merge-Base mit ' .. base, vim.log.levels.ERROR)
+    return nil
+  end
+
+  local changed, seen, untracked = {}, {}, {}
+  local function add(rel)
+    local low = rel:lower()
+    if not low:find('cypress/', 1, true) or low:find('/screenshots/', 1, true) then return end
+    if seen[rel] or vim.fn.filereadable(cwd .. '/' .. rel) == 0 then return end
+    seen[rel] = true
+    table.insert(changed, rel)
+  end
+  for rel in (git({ 'diff', '--name-only', mb }) or ''):gmatch('[^\n]+') do add(rel) end
+  for rel in (git({ 'ls-files', '--others', '--exclude-standard' }) or ''):gmatch('[^\n]+') do
+    untracked[rel] = true
+    add(rel)
+  end
+
+  local entries, keyset = {}, {}
+  local function push(list)
+    for _, e in ipairs(list) do
+      local k = e.file:lower() .. ':' .. e.line
+      if not keyset[k] then keyset[k] = true; table.insert(entries, e) end
+    end
+  end
+
+  local touched_features = {} -- abs -> lines (direkt oder indirekt), fuer die Familie
+  local helpers, ignored = {}, {}
+  local n_direct = 0
+
+  for _, rel in ipairs(changed) do
+    local abs = vim.fn.fnamemodify(cwd .. '/' .. rel, ':p')
+    if rel:lower():match('%.feature$') then
+      local lines = vim.fn.readfile(abs)
+      local why = {}
+      if untracked[rel] then
+        for i = 1, #lines do why[i] = 'neu' end
+      else
+        for s, c in (git({ 'diff', '-U0', mb, '--', rel }) or ''):gmatch('\n@@ %-[%d,]+ %+(%d+),?(%d*) @@') do
+          s, c = tonumber(s), tonumber(c ~= '' and c or '1')
+          if c == 0 then
+            -- reine Loeschung: zaehlt fuer die Zeilen davor/danach
+            why[s] = why[s] or 'geloescht'
+            why[s + 1] = why[s + 1] or 'geloescht'
+          else
+            for i = s, s + c - 1 do why[i] = 'geaendert' end
+          end
+        end
+      end
+      local e2e_rel = e2e_rel_of(rel)
+      if e2e_rel and next(why) then
+        local hit = scenarios_hit(abs, e2e_rel, lines, why)
+        n_direct = n_direct + #hit
+        push(hit)
+        touched_features[abs] = lines
+      end
+    elseif rel:lower():match('%.[jt]s$') then
+      local numstat = git({ 'diff', '--numstat', mb, '--', rel }) or ''
+      local a, d = numstat:match('^(%d+)%s+(%d+)')
+      a, d = tonumber(a or 0), tonumber(d or 0)
+      if untracked[rel] then
+        table.insert(ignored, vim.fn.fnamemodify(rel, ':t') .. ' (neu)')
+      elseif a > 0 and d > 0 then
+        table.insert(helpers, abs)
+      else
+        table.insert(ignored, vim.fn.fnamemodify(rel, ':t') .. (a > 0 and ' (nur hinzugefuegt)' or ' (nur entfernt)'))
+      end
+    end
+  end
+
+  -- Indirekt: Import-Kette rueckwaerts (bis 3 Ebenen), Step-Ordner X/ -> X.feature
+  local via = {} -- feature abs -> Hilfsdatei-Name
+  local visited = {}
+  local frontier = {}
+  for _, h in ipairs(helpers) do
+    visited[h:lower()] = true
+    table.insert(frontier, { file = h, root = vim.fn.fnamemodify(h, ':t') })
+  end
+  for _ = 1, 3 do
+    local next_frontier = {}
+    for _, f in ipairs(frontier) do
+      local feat = vim.fn.fnamemodify(f.file, ':h') .. '.feature'
+      if vim.fn.filereadable(feat) == 1 then
+        feat = vim.fn.fnamemodify(feat, ':p')
+        via[feat] = via[feat] or f.root
+      end
+      local name = vim.fn.fnamemodify(f.file, ':t:r')
+      local r = vim.system({ 'rg', '-l', '-g', '*.ts', '-g', '!**/screenshots/**',
+        '-e', '/' .. vim.pesc(name):gsub('%%', '\\') .. '[\'"]', cypress_root }, { text = true }):wait()
+      for user in (r.stdout or ''):gmatch('[^\r\n]+') do
+        local key = vim.fn.fnamemodify(user, ':p'):lower()
+        if not visited[key] then
+          visited[key] = true
+          table.insert(next_frontier, { file = vim.fn.fnamemodify(user, ':p'), root = f.root })
+        end
+      end
+    end
+    frontier = next_frontier
+  end
+  local n_indirect = 0
+  for feat, root in pairs(via) do
+    local e2e_rel = e2e_rel_of(feat)
+    if e2e_rel then
+      local lines = vim.fn.readfile(feat)
+      local all = {}
+      for i = 1, #lines do all[i] = 'indirekt: ' .. root end
+      local before = #entries
+      push(scenarios_hit(feat, e2e_rel, lines, all))
+      n_indirect = n_indirect + (#entries - before)
+      touched_features[feat] = touched_features[feat] or lines
+    end
+  end
+
+  -- Familie: Story-Tags der betroffenen Dateien -> alle Szenarien der Dateien mit diesen Tags
+  local family_tags, n_family = {}, 0
+  if with_family then
+    local tseen = {}
+    for _, lines in pairs(touched_features) do
+      local _, tags = feature_blocks(lines)
+      for _, t in ipairs(tags) do
+        if not tseen[t] then tseen[t] = true; table.insert(family_tags, t) end
+      end
+    end
+    if #family_tags > 0 then
+      local fam = e2e_scenarios_for(family_tags) or {}
+      for _, e in ipairs(fam) do e.why = 'Familie' end
+      local before = #entries
+      push(fam)
+      n_family = #entries - before
+    end
+  end
+
+  table.sort(entries, function(a, b)
+    if a.rel ~= b.rel then return a.rel < b.rel end
+    return a.line < b.line
+  end)
+  return entries, {
+    direct = n_direct, indirect = n_indirect, family = n_family, family_tags = family_tags,
+    helpers = helpers, ignored = ignored, n_changed = #changed,
+  }
+end
+
+local function dirty_cypress_e2e(with_family)
+  if vim.g.project_name ~= 'DCSRE' then
+    vim.notify('Dirty E2E only for DCSRE', vim.log.levels.WARN)
+    return
+  end
+  local entries, info = dirty_cypress_scenarios(with_family)
+  if not entries then return end
+
+  local helper_names = {}
+  for _, h in ipairs(info.helpers) do table.insert(helper_names, vim.fn.fnamemodify(h, ':t')) end
+  local msg = {
+    string.format('%d geaenderte Cypress-Datei(en) vs Merge-Base', info.n_changed),
+    string.format('  direkt geaendert: %d Szenario(en)', info.direct),
+    string.format('  indirekt (ueber %s): %d', #helper_names > 0 and table.concat(helper_names, ', ') or '-', info.indirect),
+  }
+  if with_family then
+    table.insert(msg, string.format('  Familie (%s): %d', #info.family_tags > 0 and table.concat(info.family_tags, ', ') or 'keine Story-Tags', info.family))
+  end
+  if #info.ignored > 0 then
+    table.insert(msg, '  ohne Wirkung auf Bestehendes: ' .. table.concat(info.ignored, ', '))
+  end
+  vim.notify(table.concat(msg, '\n'), vim.log.levels.INFO, { timeout = 12000 })
+
+  if #entries == 0 then
+    vim.notify('Keine betroffenen E2E-Szenarien -- nichts zu starten', vim.log.levels.WARN)
+    return
+  end
+  local untagged = 0
+  for _, e in ipairs(entries) do
+    if e.test_id == '?' then untagged = untagged + 1 end
+  end
+  if untagged > 0 then
+    vim.notify(string.format('%d Szenario(s) ohne Test-Ticket-Tag -- per Tag nicht startbar', untagged), vim.log.levels.WARN)
+  end
+  run_e2e_entries(entries, with_family and 'dirty + Familie' or 'dirty')
+end
+
+vim.keymap.set('n', '<leader>sDtEe', function() dirty_cypress_e2e(false) end,
+  { desc = '[S]earch [D]irty [T]ests [E]2E [e]xakt | geaenderte Szenarien + indirekt ueber geaenderte Steps/Pages/Factories/Mocks sofort starten' })
+vim.keymap.set('n', '<leader>sDtEE', function() dirty_cypress_e2e(true) end,
+  { desc = '[S]earch [D]irty [T]ests [E]2E [E] Familie | wie sDtEe + alle Szenarien der Story-Familie (Tags aus den betroffenen Dateien)' })
 
 -- ---------------------------------------------------------------------------
 -- <leader>xT — Integrationstest IM DEBUGGER starten (Breakpoints, Variablen ansehen)

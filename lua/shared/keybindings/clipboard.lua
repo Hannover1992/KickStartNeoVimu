@@ -497,3 +497,53 @@ vim.keymap.set('n', '<leader>gyd', function()
   local file_count = select(2, diff:gsub('diff %-%-git', ''))
   vim.notify('Branch diff copied! (' .. file_count .. ' files, ' .. line_count .. ' lines vs ' .. base_branch .. ')', vim.log.levels.INFO)
 end, { desc = '[G]it [Y]ank [D]iff entire branch vs base' })
+
+-- Git Yank Uncommitted (<leader>gyu)
+-- Alles seit dem letzten Commit ins Clipboard: git diff HEAD (staged + unstaged, alle Dateien)
+-- plus neue, noch nicht getrackte Dateien als "new file"-Diff. Dasselbe, was <leader>gd zeigt.
+-- git laeuft ohne Shell (Liste statt String) im Repo-Root -- Pfade mit Leerzeichen sind so kein Thema.
+vim.keymap.set('n', '<leader>gyu', function()
+  local root = vim.fn.systemlist({ 'git', 'rev-parse', '--show-toplevel' })[1]
+  if vim.v.shell_error ~= 0 or not root then
+    vim.notify('Not in a git repository!', vim.log.levels.WARN)
+    return
+  end
+  -- nur stdout: vim.fn.system mischt stderr dazu ("LF will be replaced by CRLF" mitten im Diff)
+  local function git(args)
+    return vim.system(vim.list_extend({ 'git', '-C', root }, args), { text = true }):wait().stdout or ''
+  end
+
+  local parts = { git({ 'diff', '--no-color', 'HEAD' }) }
+  local untracked = vim.fn.systemlist({ 'git', '-C', root, 'ls-files', '--others', '--exclude-standard' })
+  for _, rel in ipairs(untracked) do
+    -- --no-index liefert Exit 1 bei Unterschieden, das ist hier der Normalfall
+    table.insert(parts, git({ 'diff', '--no-color', '--no-index', '--', '/dev/null', rel }))
+  end
+  local diff = table.concat(parts, '')
+
+  if diff == '' then
+    vim.notify('Keine uncommitteten Aenderungen', vim.log.levels.INFO)
+    return
+  end
+  local head = vim.trim(git({ 'log', '-1', '--format=%h %s' }))
+  local branch = vim.trim(git({ 'branch', '--show-current' }))
+  diff = string.format('# Uncommitted (git diff HEAD) auf %s, HEAD %s\n', branch, head) .. diff
+
+  vim.fn.setreg('+', diff)
+  local line_count = select(2, diff:gsub('\n', '\n'))
+  local file_count = select(2, diff:gsub('diff %-%-git', ''))
+  vim.notify(string.format('Uncommitted diff copied! (%d files, davon %d neu, %d lines)', file_count, #untracked, line_count),
+    vim.log.levels.INFO)
+end, { desc = '[G]it [Y]ank [U]ncommitted: git diff HEAD + neue Dateien (wie <leader>gd)' })
+
+-- <leader>gj: Datei + Zeile aus der Zwischenablage oeffnen (Stelle aus Claude Code kopiert) -> shared/clip_jump.lua
+vim.keymap.set('n', '<leader>gj', function() require('shared.clip_jump').jump() end,
+  { desc = '[G]o [J]ump: Stellen aus der Zwischenablage laden (Buffer + Cursor je Datei, Alt+l/Alt+h, ]q)' })
+-- <leader>gJ: die Stellenliste DIESER Lane (.claude/stellen/aktuell.qf, schreibt der Skill /_stellen) laden,
+-- vorher aufraeumen wie bD. Datei statt Zwischenablage, weil mehrere Sitzungen die Zwischenablage ueberschreiben.
+vim.keymap.set('n', '<leader>gJ', function()
+  local cj = require('shared.clip_jump')
+  cj.load_file(cj.dir() .. '/aktuell.qf', { cleanup = true })
+end, { desc = '[G]o [J]ump Liste: .claude/stellen/aktuell.qf der Lane laden (vorher aufraeumen wie bD)' })
+vim.keymap.set('n', '<leader>gH', function() require('shared.clip_jump').history() end,
+  { desc = '[G]o [H]istorie: aeltere Stellenlisten dieser Lane waehlen und laden' })

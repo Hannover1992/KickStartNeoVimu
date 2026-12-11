@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; width: 460px; background: #1a1b26; color: #c0caf5; font: 13px/1.4 Consolas, monospace; }
+  header { padding: 8px 10px; border-bottom: 1px solid #2f334d; }
+  #scope { color: #9ece6a; font-weight: bold; }
+  #hint { color: #565f89; font-size: 11px; }
+  input { box-sizing: border-box; width: 100%; margin-top: 6px; padding: 5px 7px; background: #24283b; color: #c0caf5;
+          border: 1px solid #3b4261; border-radius: 4px; font: inherit; outline: none; }
+  ul { list-style: none; margin: 0; padding: 4px 0; max-height: 420px; overflow-y: auto; }
+  li { padding: 5px 10px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  li .n { color: #7aa2f7; display: inline-block; width: 1.6em; }
+  li .c { color: #565f89; }
+  li .h { color: #737aa2; font-size: 11px; display: block; padding-left: 1.6em; overflow: hidden; text-overflow: ellipsis; }
+  li.sel { background: #2f334d; }
+  li.new .n, li.new { color: #e0af68; }
+  #empty { padding: 10px; color: #565f89; }
+</style>
+</head>
+<body>
+<header>
+  <div>Verschieben: <span id="scope"></span></div>
+  <div id="hint">Tippen = filtern · ↓↑ / Ctrl+j/k = waehlen · 1–9 = direkt · Tab = was mitgeht · Enter = los · Esc = abbrechen</div>
+  <input id="q" placeholder="Zielfenster suchen (Titel oder Host) …" autofocus>
+</header>
+<ul id="list"></ul>
+<script src="popup.js"></script>
+</body>
+</html>

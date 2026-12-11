@@ -353,7 +353,8 @@ end, { desc = '[B]uffer [C]opy (alle offenen Datei-Buffer + Pfad/Commit-Header i
 -- <leader>bD - alle Datei-Buffer schliessen, OHNE dass Neovim zugeht.
 -- Bewusst kein :%bd / :bufdo bd: das laeuft bei Terminal-Buffern und Sonderfenstern
 -- (neo-tree, Telescope-Reste) in Fehler und kann den letzten Split killen.
--- Gedacht als Vorstufe zu sDo/sDc: erst alles weg, dann gezielt neu laden.
+-- Gedacht als Vorstufe zu sDo/sDc/sDC: erst alles weg, dann gezielt neu laden. "Alles" heisst
+-- auch: Quickfix-Listen (Hunks der alten Episode) und die gitsigns-Base von hC.
 vim.keymap.set('n', '<leader>bD', function()
   -- Zuerst ein leeres Scratch-Buffer ins aktuelle Fenster haengen: damit ist IMMER ein
   -- gueltiger Buffer sichtbar. Neovim legt zwar auch selbst ein [No Name] an, aber erst
@@ -369,8 +370,8 @@ vim.keymap.set('n', '<leader>bD', function()
       if vim.bo[buf].buftype ~= '' then
         -- Terminals (toggleterm: rbw, Docker, Testrunner) bleiben unangetastet --
         -- gleiche Regel wie sDkp. Ein laufender Backend-Start soll durch Aufraeumen
-        -- nicht sterben.
-        kept = kept + 1
+        -- nicht sterben. Gezaehlt werden nur echte Terminals (nicht Quickfix/neo-tree).
+        if vim.bo[buf].buftype == 'terminal' then kept = kept + 1 end
       elseif vim.bo[buf].modified then
         -- Ungespeichertes wird NICHT weggeworfen: bD ist ein Aufraeum-Key, kein
         -- Datenverlust-Key. Wer wirklich verwerfen will, hat :bd! pro Buffer.
@@ -382,11 +383,27 @@ vim.keymap.set('n', '<leader>bD', function()
     end
   end
 
+  -- Auch die Hunks der alten Episode weg: Quickfix-Listen (hC/qh/sDf) zeigen sonst weiter auf die
+  -- geschlossenen Dateien, ]q oeffnet sie wieder, und sDf nimmt die juengste Hunk-Liste im Verlauf --
+  -- also die der alten Episode. Die gitsigns-Base von hC zeigt sonst weiter auf deren Elternteil.
+  local qf_lists = vim.fn.getqflist({ nr = '$' }).nr
+  if qf_lists > 0 then
+    vim.cmd('cclose')
+    vim.fn.setqflist({}, 'f')
+  end
+  local base_reset = false
+  if vim.g.gitsigns_branch_mode then
+    base_reset = pcall(function() require('gitsigns').change_base(nil, true) end)
+    vim.g.gitsigns_branch_mode = false
+  end
+
   local msg = string.format('%d Buffer geschlossen', closed)
   if modified > 0 then msg = msg .. string.format(', %d ungespeichert (bleiben offen)', modified) end
   if kept > 0 then msg = msg .. string.format(', %d Terminal(s) unangetastet', kept) end
+  if qf_lists > 0 then msg = msg .. string.format('\n%d Quickfix-Liste(n) geleert (Hunks/Fahrplan)', qf_lists) end
+  if base_reset then msg = msg .. '\nGutter-Base zurueck auf HEAD (uncommitted)' end
   vim.notify(msg, vim.log.levels.INFO)
-end, { desc = '[B]uffer [D]elete ALL (Terminals + ungespeicherte bleiben, Neovim bleibt offen)' })
+end, { desc = '[B]uffer [D]elete ALL + Hunk-Listen/Gutter-Base zuruecksetzen (Terminals + ungespeicherte bleiben)' })
 
 -- Buffer-Navigation: Alt+h/Alt+l -- vorheriger/naechster Buffer.
 -- NICHT Ctrl+h/Ctrl+l: die sind Window-Fokus-Wechsel (Zeile 251-252), Kickstart-
@@ -580,6 +597,7 @@ require('lazy').setup({
             vim.notify('No file in current buffer!', vim.log.levels.ERROR)
             return
           end
+          vim.g.zeitreise_origin = vim.fn.expand('%:p') -- <leader>gO findet so die Datei auch nach Umbenennung
           vim.cmd('DiffviewFileHistory ' .. filepath)
           vim.notify('Opened diff history for: ' .. filepath, vim.log.levels.INFO)
         end,
@@ -695,6 +713,13 @@ require('lazy').setup({
         merge_tool   = { layout = 'diff3_horizontal', disable_diagnostics = true },
         file_history = { layout = 'diff2_horizontal', disable_diagnostics = true },
       },
+      -- <leader>gO im Diff/in der Historie: Diffview zu, Datei in genau dieser Fassung (shared/zeitreise.lua)
+      keymaps = {
+        view = { { 'n', '<leader>gO', function() require('shared.zeitreise').from_diffview() end,
+          { desc = 'Zeitreise: in die Fassung dieses Fensters springen (ohne Diff)' } } },
+        file_history_panel = { { 'n', '<leader>gO', function() require('shared.zeitreise').from_diffview() end,
+          { desc = 'Zeitreise: in die gewaehlte Fassung springen (ohne Diff)' } } },
+      },
       hooks = {
         diff_buf_read = function(bufnr)
           -- Treesitter pro Diff-Buffer aus (verhindert Race bei grossen Files)
@@ -787,6 +812,32 @@ require('lazy').setup({
         },
         callback = function()
           vim.opt_local.swapfile = false
+        end,
+      })
+
+      -- Bild-Vorschau im Fenster unter dem Cursor, sobald er auf einer ![[bild.png]]-Zeile steht
+      require('shared.img_preview').setup()
+
+      -- Enter auf [[Name]] = dasselbe wie <leader>of (oeffnen oder neu anlegen, ohne den Vault zu
+      -- durchsuchen). Obsidians eigene smart_action haengt bei noch nicht vorhandenen Notizen (s.
+      -- <leader>of). Ueberschreibt nur den Link-Fall; Checkbox, Tag, Ueberschrift bleiben bei Obsidian.
+      -- ObsidianNoteEnter kommt direkt nachdem Obsidian sein <CR> fuer den Buffer gesetzt hat.
+      vim.api.nvim_create_autocmd('User', {
+        pattern = 'ObsidianNoteEnter',
+        callback = function(ev)
+          vim.keymap.set('n', '<CR>', function()
+            local line = vim.api.nvim_get_current_line()
+            local col = vim.api.nvim_win_get_cursor(0)[2] + 1
+            for s, inner, e in line:gmatch('()%[%[(.-)%]%]()') do
+              local name = inner:match('^[^|#]*')
+              -- ![[bild.png]] usw. nicht: Endung, die nicht .md ist
+              if col >= s and col < e and not (name:match('%.%w+$') and not name:match('%.md$')) then
+                vim.schedule(function() vim.fn.maparg('<leader>of', 'n', false, true).callback() end)
+                return ''
+              end
+            end
+            return require('obsidian.api').smart_action()
+          end, { expr = true, buffer = ev.buf, desc = 'Obsidian: [[Link]] oeffnen/anlegen, sonst Smart Action' })
         end,
       })
     end,
@@ -915,49 +966,67 @@ require('lazy').setup({
             end
             vim.notify('Öffne in Chrome: ' .. url, vim.log.levels.INFO)
           else
-            -- Interne Wiki-Links via Obsidian
-            vim.cmd('Obsidian follow_link')
+            -- [[Name]] selbst aufloesen statt Obsidian follow_link: das durchsucht bei einer NOCH
+            -- NICHT vorhandenen Notiz den ganzen Vault (DCS: ~31.000 Notizen) und hing gemessen
+            -- 2026-11-10 ueber 60 s, ohne je zu fragen. Reihenfolge: neben der aktuellen Datei,
+            -- Pfad ab Vault-Root, Dateiname irgendwo im Vault (rg, ~1 s) -- sonst neu anlegen
+            -- neben der aktuellen Datei (wie new_notes_location = current_dir).
+            local col = vim.api.nvim_win_get_cursor(0)[2] + 1
+            local target
+            for s, inner, e in line:gmatch('()%[%[(.-)%]%]()') do
+              if not target or (col >= s and col < e) then target = inner end
+            end
+            local name = target and vim.trim(target:match('^[^|#]*'))
+            -- Bilder/Anhaenge (![[x.png]]) und Links ohne Namen weiter ueber Obsidian
+            if not name or name == '' or (name:match('%.%w+$') and not name:match('%.md$')) then
+              vim.cmd('Obsidian follow_link')
+              return
+            end
+            local file = name:gsub('%.md$', '') .. '.md'
+            local dir = vim.fn.expand('%:p:h')
+            local vault = vim.fs.root(0, '.obsidian')
+            local function open(p) vim.cmd('edit ' .. vim.fn.fnameescape(p)) end
+            for _, p in ipairs({ dir .. '/' .. file, vault and (vault .. '/' .. file) }) do
+              if p and vim.fn.filereadable(p) == 1 then return open(p) end
+            end
+            if vault then
+              local r = vim.system({ 'rg', '--files', '--iglob', '**/' .. vim.fs.basename(file), vault }, { text = true }):wait()
+              local hit = (r.stdout or ''):match('[^\r\n]+')
+              if hit then return open(hit) end
+            end
+            local new = dir .. '/' .. file
+            vim.fn.mkdir(vim.fn.fnamemodify(new, ':h'), 'p')
+            vim.fn.writefile({ '# ' .. vim.fs.basename(name) }, new)
+            open(new)
+            vim.notify('Neue Notiz angelegt: ' .. vim.fn.fnamemodify(new, ':~:.'), vim.log.levels.INFO)
           end
         end,
-        desc = '[O]bsidian [F]ollow link (URLs in Chrome)',
+        desc = '[O]bsidian [F]ollow link: [[Name]] oeffnen oder neu anlegen (URLs in Chrome)',
       },
 
       -- Bild unter Cursor öffnen (robust - extrahiert Pfad aus Wiki-Link)
       {
         '<leader>op',
         function()
-          -- Extrahiere Bild-Name aus Wiki-Link ![[...]]
-          local line = vim.api.nvim_get_current_line()
-          local img = line:match('!%[%[(.-%.[pP][nN][gG])%]%]') or line:match('!%[%[(.-%.[jJ][pP][eE]?[gG])%]%]')
-
-          if not img then
-            vim.notify('Kein Bild-Link auf dieser Zeile gefunden', vim.log.levels.WARN)
+          -- Bild der Zeile wie die Inline-Vorschau finden (neben der Notiz, attachments, ganzer Vault)
+          -- und in JPEGView oeffnen (C++, startet sofort). Vorher Start-Process = Windows-Standard-App
+          -- (Paint), traege. JPEGView fehlt -> weiter die Standard-App.
+          local ip = require('shared.img_preview')
+          local name = ip.link_on_line()
+          local path = name and ip.resolve(name)
+          if not path then
+            vim.notify(name and ('Bild nicht gefunden: ' .. name) or 'Kein Bild-Link auf dieser Zeile', vim.log.levels.WARN)
             return
           end
-
-          -- Finde Vault-Root (suche nach .obsidian/)
-          local current = vim.fn.expand('%:p:h')
-          local vault_root = current
-          while vault_root ~= '' and vault_root ~= '/' and vault_root ~= 'C:\\' do
-            if vim.fn.isdirectory(vault_root .. '/.obsidian') == 1 or vim.fn.isdirectory(vault_root .. '\\.obsidian') == 1 then
-              break
-            end
-            vault_root = vim.fn.fnamemodify(vault_root, ':h')
-          end
-
-          -- Vollständiger Pfad zum Bild
-          local img_path = vault_root .. '/attachments/' .. img
-          local img_path_win = img_path:gsub('/', '\\')
-          local img_path_check = img_path:gsub('\\', '/')
-
-          if vim.fn.filereadable(img_path_check) == 1 then
-            vim.fn.system('powershell.exe -Command "Start-Process \'' .. img_path .. '\'"')
-            vim.notify('Öffne: ' .. img, vim.log.levels.INFO)
-          else
-            vim.notify('Bild nicht gefunden: ' .. img_path, vim.log.levels.ERROR)
-          end
+          ip.open_external(path)
+          vim.notify('Öffne: ' .. vim.fs.basename(path), vim.log.levels.INFO)
         end,
-        desc = '[O]bsidian [P]review image',
+        desc = '[O]bsidian [P]review image (JPEGView)',
+      },
+      {
+        '<leader>oP',
+        function() require('shared.img_preview').open_all() end,
+        desc = '[O]bsidian alle Bilder der Notiz in JPEGView (Bild runter/hoch blaettert)',
       },
 
       -- Graph View (öffnet Obsidian App mit Graph)
@@ -1151,7 +1220,17 @@ require('lazy').setup({
       start_in_insert = true, -- Start in insert mode
       persist_size = true,
       close_on_exit = true, -- Close terminal when process exits
+      -- WEITER UNTEN: config ergaenzt <C-/> (Windows-nvim sieht Ctrl+/ als <C-/>, nicht als <C-_>)
     },
+    config = function(_, opts)
+      require('toggleterm').setup(opts)
+      -- open_mapping ist nur EIN Key (<C-_>). Je nach Terminal kommt Ctrl+/ aber als <C-/> an
+      -- (Windows Terminal + nvim 0.10+). Beide belegen, inkl. Zaehler: 44<C-/> = Terminal 44.
+      local toggle = '<Cmd>execute v:count . "ToggleTerm"<CR>'
+      vim.keymap.set('n', '<C-/>', toggle, { desc = 'Toggle Terminal (Zaehler = Nummer)', silent = true })
+      vim.keymap.set('i', '<C-/>', '<Esc><Cmd>ToggleTerm<CR>', { desc = 'Toggle Terminal', silent = true })
+      vim.keymap.set('t', '<C-/>', '<Cmd>ToggleTerm<CR>', { desc = 'Toggle Terminal', silent = true })
+    end,
   },
 
   -- vim-dadbod - Database client for Neovim (MSSQL, PostgreSQL, MySQL, etc.)
@@ -1426,9 +1505,12 @@ require('lazy').setup({
           local patterns = vim.g.neotree_test_filter_active
             and { '*Test*', '*test*', '*Tests*', '*cypress*', '*e2e*' }
             or {}
-          require('neo-tree').setup({
+          -- setup() setzt alles nicht Angegebene auf Standard zurueck: die ganze Konfiguration aus
+          -- config() mitgeben (Fenster, Schichten, Symbole ...), nur den Filter austauschen
+          local layers = require('shared.neotree_sort')
+          require('neo-tree').setup(vim.tbl_deep_extend('force', layers.last_opts or layers.opts(), {
             filesystem = { filtered_items = { hide_by_pattern = patterns } },
-          })
+          }))
           require('neo-tree.sources.manager').refresh('filesystem')
           vim.notify(
             vim.g.neotree_test_filter_active and 'Test-Ordner ausgeblendet (nur View, nichts geloescht)'
@@ -1450,7 +1532,64 @@ require('lazy').setup({
         end,
       })
 
-      require('neo-tree').setup({
+      -- Breite: im Baum so breit wie die Dateinamen (hoechstens die halbe Bildschirmbreite), beim
+      -- Verlassen (Enter auf Datei, zurueck in den Code) wieder 30. Die Spalten Groesse/Typ/Datum
+      -- sind unten abgeschaltet, sonst fuellten sie die gewonnene Breite.
+      local NARROW, WIDE_SHARE = 30, 0.5
+      local function tree_state(buf)
+        local mgr = require('neo-tree.sources.manager')
+        for _, s in ipairs({ 'filesystem', 'buffers', 'git_status' }) do
+          local ok, st = pcall(mgr.get_state, s)
+          if ok and st and st.bufnr == buf and st.tree and st.current_position == 'left' then return st end
+        end
+      end
+      local function set_tree_width(win, st, width)
+        if vim.api.nvim_win_get_width(win) == width then return end
+        vim.api.nvim_win_set_width(win, width)
+        st.win_width = width
+        require('neo-tree.ui.renderer').redraw(st) -- Zeilen sind auf die alte Breite gekuerzt
+      end
+      -- false = Baum noch nicht gezeichnet (erstes Oeffnen: Fenster und Buffer kommen vor den Zeilen)
+      local function widen()
+        local win, buf = vim.api.nvim_get_current_win(), vim.api.nvim_get_current_buf()
+        if vim.bo[buf].filetype ~= 'neo-tree' then return true end
+        local st = tree_state(buf)
+        if not st then return false end
+        local want, nodes = NARROW, 0
+        for lnum = 1, vim.api.nvim_buf_line_count(buf) do
+          local ok, node = pcall(st.tree.get_node, st.tree, lnum)
+          -- Tiefe 1 = Kopfzeile mit dem ganzen Pfad ("OPEN BUFFERS in ~\..."): darf abgeschnitten sein
+          if ok and node and node.name and node:get_depth() > 1 then
+            nodes = nodes + 1
+            -- Einrueckung + Symbol + Name + " #12" (Buffernummer) + Git-Status
+            want = math.max(want, node:get_depth() * 2 + vim.fn.strdisplaywidth(node.name) + 10)
+          end
+        end
+        if nodes == 0 then return false end
+        set_tree_width(win, st, math.min(want, math.floor(vim.o.columns * WIDE_SHARE)))
+        return true
+      end
+      vim.api.nvim_create_autocmd({ 'WinEnter', 'BufEnter' }, {
+        callback = function()
+          if vim.bo.filetype ~= 'neo-tree' or widen() then return end
+          for _, ms in ipairs({ 100, 300, 800 }) do
+            vim.defer_fn(function() if vim.bo.filetype == 'neo-tree' then widen() end end, ms)
+          end
+        end,
+      })
+      vim.api.nvim_create_autocmd('WinLeave', {
+        callback = function()
+          local win, buf = vim.api.nvim_get_current_win(), vim.api.nvim_get_current_buf()
+          if vim.bo[buf].filetype ~= 'neo-tree' then return end
+          local st = tree_state(buf)
+          if st then set_tree_width(win, st, NARROW) end
+        end,
+      })
+
+      -- Projekte nach Schichten sortiert, eingefaerbt, mit Ueberschrift je Schicht (shared/neotree_sort.lua).
+      -- last_opts: <leader>set ruft setup() erneut und braucht dafuer die vollstaendige Konfiguration.
+      local layers = require('shared.neotree_sort')
+      layers.last_opts = vim.tbl_deep_extend('force', layers.opts(), {
         filesystem = {
           follow_current_file = {
             enabled = true, -- Auto-reveal current file
@@ -1459,9 +1598,17 @@ require('lazy').setup({
         },
         window = {
           position = 'left',
-          width = 30,
+          width = NARROW,
+          -- 'e' = neo-trees "Breite automatisch" -- kam bei zu langsamem <leader>e im Baum an und zog
+          -- das Fenster samt Groesse/Typ/Datum ueber den halben Bildschirm. Die Breite regeln die
+          -- WinEnter/WinLeave-Autocmds oben.
+          mappings = { ['e'] = 'none' },
         },
         default_component_configs = {
+          -- Groesse/Typ/Datum aus: der Baum wird zum Lesen langer Dateinamen breit, nicht fuer Spalten
+          file_size = { enabled = false },
+          type = { enabled = false },
+          last_modified = { enabled = false },
           icon = {
             folder_closed = "▶",
             folder_open = "▼",
@@ -1485,6 +1632,7 @@ require('lazy').setup({
         },
         use_default_mappings = true,
       })
+      require('neo-tree').setup(layers.last_opts)
     end,
   },
 
@@ -1502,13 +1650,21 @@ require('lazy').setup({
       layout = {
         default_direction = 'right',
         min_width = 30,
+        -- zwei Zeichenspalten je Methode: Hunk-Liste (sDC/hO) + rot = uncommitted (shared/aerial_git.lua)
+        win_opts = { signcolumn = 'yes:2' },
       },
+      -- aerial-Standard plus Property: BusinessObjects/DTOs bestehen fast nur aus Properties
+      filter_kind = { 'Class', 'Constructor', 'Enum', 'Function', 'Interface', 'Module', 'Method', 'Struct', 'Property' },
       on_attach = function(bufnr)
         -- Jump forwards/backwards with '{' and '}'
         vim.keymap.set('n', '{', '<cmd>AerialPrev<CR>', { buffer = bufnr })
         vim.keymap.set('n', '}', '<cmd>AerialNext<CR>', { buffer = bufnr })
       end,
     },
+    config = function(_, opts)
+      require('aerial').setup(opts)
+      require('shared.aerial_git').setup()
+    end,
   },
 
   -- twilight.nvim - Dims inactive portions of code
@@ -1662,6 +1818,40 @@ require('lazy').setup({
       -- Breakpoints
       { '<leader>xt', function() require('dap').toggle_breakpoint() end, desc = 'Debug: [T]oggle Breakpoint' },
       { '<leader>xC', function() require('dap').set_breakpoint(vim.fn.input('Breakpoint condition: ')) end, desc = 'Debug: [C]onditional Breakpoint' },
+      -- xB: Breakpoints an ALLEN Stellen der aktuellen Quickfix-Liste (z. B. nach gJ: Stellenliste der
+      -- Code-Fuehrung, oder nach sDS/hC). Owner-Wunsch 2026-12-11: Liste laden, xB, xT -- statt je Stelle xt.
+      -- set_breakpoint je Stelle im jeweiligen Buffer (nvim_buf_call): laeuft schon eine Debug-Sitzung,
+      -- schickt nvim-dap sie sofort mit. Methodenkoepfe gehen (netcoredbg nimmt die oeffnende Klammer),
+      -- Felder/Kommentare/Leerzeilen lehnt netcoredbg ab -> ❌ am Rand, der bp_monitor meldet sie am Ende.
+      {
+        '<leader>xB',
+        function()
+          local dap = require('dap')
+          local qf = vim.fn.getqflist({ title = 0, items = 0 })
+          local n, seen = 0, {}
+          for _, it in ipairs(qf.items or {}) do
+            local b = it.bufnr
+            if b and b > 0 and it.lnum and it.lnum > 0 and not seen[b .. ':' .. it.lnum] then
+              seen[b .. ':' .. it.lnum] = true
+              vim.fn.bufload(b)
+              vim.bo[b].buflisted = true
+              vim.api.nvim_buf_call(b, function()
+                pcall(vim.api.nvim_win_set_cursor, 0, { it.lnum, 0 })
+                dap.set_breakpoint()
+              end)
+              n = n + 1
+            end
+          end
+          if n == 0 then
+            return vim.notify('Quickfix-Liste ist leer -- erst gJ (Stellenliste) oder gj laden', vim.log.levels.WARN, { title = 'xB' })
+          end
+          vim.notify(string.format('%d Breakpoints gesetzt aus: %s\nJetzt <leader>xT (Test im Debugger), <leader>xX = alle weg',
+            n, qf.title or 'Quickfix'), vim.log.levels.INFO, { title = 'xB' })
+        end,
+        desc = 'Debug: [B]reakpoints an allen Stellen der Quickfix-Liste (nach gJ)',
+      },
+      { '<leader>xX', function() require('dap').clear_breakpoints(); vim.notify('Alle Breakpoints entfernt', vim.log.levels.INFO, { title = 'xX' }) end,
+        desc = 'Debug: alle Breakpoints entfernen' },
       -- UI
       { '<leader>xw', function() require('dapui').toggle() end, desc = 'Debug: [W]indow Toggle (DAP UI)' },
       { '<leader>xe', function() require('dapui').eval() end, desc = 'Debug: [E]val', mode = { 'n', 'v' } },
@@ -1852,17 +2042,20 @@ require('lazy').setup({
   -- SonarLint Connected Mode: dieselben Issues wie im SonarQube-Server-Dashboard, live in Neovim
   -- Voraussetzung: $env:SONARQUBE_TOKEN / $env:SONARQUBE_URL im PowerShell-Profil (siehe $PROFILE)
   -- LSP-Server via `:MasonInstall sonarlint-language-server` (auch ueber mason-tool-installer.ensure_installed)
+  -- Analyzer-Jars kommen VOM SERVER (shared/sonar_scope.lua), nicht aus Mason: gemessen an PR 340 meldeten
+  -- die aelteren Mason-Jars andere Funde als die Pipeline (FE 0 von 3, dafuer 8 falsche). Fehlen die
+  -- Server-Jars noch, laeuft Mason als Rueckfall und der Abgleich laedt sie im Hintergrund nach.
   {
     'https://gitlab.com/schrieveslaach/sonarlint.nvim',
-    ft = 'cs',
+    ft = { 'cs', 'typescript', 'javascript', 'html', 'htmlangular', 'css', 'scss' },
     dependencies = { 'neovim/nvim-lspconfig', 'mason-org/mason.nvim' },
     config = function()
       -- connectionId "itsg" ist frei gewaehlt, muss nur mit der connections-Tabelle unten uebereinstimmen
       local connection_id = 'itsg'
-      -- Projekt-Key aus dem SonarQube-Server je Projekt (vim.g.project_name aus shared/project.lua)
-      local sonar_project_keys = {
-        DCSRE = 'DCSRE_Backend',
-      }
+      local scope = require('shared.sonar_scope')
+      scope.hook_publish()
+      -- Projekt-Keys je Teilbaum (Backend/Frontend) stehen in sonar_scope.PROJECTS
+      local be_part, fe_part = scope.part('Backend'), scope.part('Frontend')
 
       -- Java-Pfad NICHT ueber PATH: der Mason-Wrapper 'sonarlint-language-server' ruft blind
       -- 'java' auf und stirbt still ("'java' is not recognized"), wenn Neovim aus einer Shell
@@ -1885,6 +2078,26 @@ require('lazy').setup({
 
       local mason_pkg = vim.fn.stdpath('data') .. '/mason/packages/sonarlint-language-server/extension'
       local mason_analyzers = vim.fn.stdpath('data') .. '/mason/share/sonarlint-analyzers'
+
+      -- Server-Version des Analyzers, sonst Mason. scope.started_with merkt sich, womit gestartet wurde
+      -- (sDS/sDA/Harvest melden so eine Abweichung zum Server statt still falsch zu zaehlen).
+      local server_jars = scope.local_plugins()
+      local function analyzer(key, mason_file)
+        if server_jars[key] then
+          scope.started_with[key] = server_jars[key].version
+          return server_jars[key].path
+        end
+        scope.started_with[key] = 'mason'
+        return mason_analyzers .. '/' .. mason_file
+      end
+
+      local function connected_settings()
+        return {
+          connections = {
+            sonarqube = { { connectionId = connection_id, serverUrl = vim.env.SONARQUBE_URL, disableNotifications = false } },
+          },
+        }
+      end
 
       require('sonarlint').setup({
         server = {
@@ -1915,33 +2128,28 @@ require('lazy').setup({
               output = { showVerboseLogs = true },
               -- Explizit: ohne das analysiert der Server ggf. gar nicht
               automaticAnalysis = true,
-              connectedMode = {
-                connections = {
-                  sonarqube = {
-                    {
-                      connectionId = connection_id,
-                      serverUrl = vim.env.SONARQUBE_URL,
-                      disableNotifications = false,
-                    },
-                  },
-                },
-              },
+              connectedMode = connected_settings(),
             },
+            -- Zeitlimit fuer das Laden der Solution durch die gebuendelte OmniSharp-Instanz (Standard 60 s).
+            -- Gemessen 03.12.2026 LaneD: VDEK.DCSP.sln braucht laenger -> SonarLint-Log "OmnisharpSensor:
+            -- Timeout waiting for the solution to be loaded", danach "Analysis detected 0 issues" -- die
+            -- C#-Analyse fiel still aus (sDS sah keine S-Regeln). Schluessel laut sonarlint-ls.jar:
+            -- omnisharp.projectLoadTimeout (-> sonar.cs.internal.loadProjectsTimeout).
+            omnisharp = { projectLoadTimeout = 600 },
           },
           init_options = {
             omnisharpDirectory = mason_pkg .. '/omnisharp',
             csharpOssPath = mason_analyzers .. '/sonarcsharp.jar',
-            csharpEnterprisePath = mason_analyzers .. '/csharpenterprise.jar',
+            csharpEnterprisePath = analyzer('csharpenterprise', 'csharpenterprise.jar'),
           },
           before_init = function(_params, config)
-            local project_key = sonar_project_keys[vim.g.project_name]
-            if not project_key then
+            if not be_part then
               vim.notify('[SonarLint] Kein Projekt-Key fuer ' .. tostring(vim.g.project_name) .. ' hinterlegt - Connected Mode inaktiv', vim.log.levels.WARN)
               return
             end
             config.settings.sonarlint.connectedMode.project = {
               connectionId = connection_id,
-              projectKey = project_key,
+              projectKey = be_part.key,
             }
           end,
         },
@@ -1956,6 +2164,54 @@ require('lazy').setup({
         root_dir = vim.g.project_root_windows or vim.fn.getcwd(),
         filetypes = { 'cs' },
       })
+
+      -- Zweiter Client fuers Frontend, gebunden an das FE-Projekt auf dem Server. Eigener root_dir =
+      -- eigener Client (sonarlint.nvim haelt je root_dir einen). Braucht node fuer die JS/TS-Analyse.
+      -- Nur Windows: dort liegen Token ($PROFILE) und root_dir ist ein Windows-Pfad.
+      local node_bin = vim.fn.exepath('node')
+      if is_windows and fe_part and vim.g.project_root_windows and node_bin ~= '' then
+        require('sonarlint').setup({
+          server = {
+            cmd = {
+              java_bin, '-jar', mason_pkg .. '/server/sonarlint-ls.jar', '-stdio', '-analyzers',
+              analyzer('javascript', 'sonarjs.jar'), analyzer('web', 'sonarhtml.jar'),
+            },
+            -- nvim nennt Angular-Templates 'htmlangular'; SonarLint kennt nur 'html'
+            get_language_id = function(_bufnr, filetype)
+              return filetype == 'htmlangular' and 'html' or filetype
+            end,
+            settings = {
+              sonarlint = {
+                output = { showVerboseLogs = true },
+                automaticAnalysis = true,
+                pathToNodeExecutable = node_bin,
+                connectedMode = vim.tbl_extend('force', connected_settings(), {
+                  project = { connectionId = connection_id, projectKey = fe_part.key },
+                }),
+              },
+            },
+          },
+          connected = {
+            get_credentials = function(_client_id, _url)
+              return vim.env.SONARQUBE_TOKEN
+            end,
+          },
+          root_dir = vim.g.project_root_windows .. '\\' .. fe_part.dir:gsub('/$', ''):gsub('/', '\\'),
+          filetypes = scope.FE_FILETYPES,
+        })
+      end
+
+      -- Server-Analyzer im Hintergrund abgleichen; neue Versionen greifen nach :LspRestart / Neustart
+      if scope.has_env() then
+        vim.defer_fn(function()
+          scope.sync_plugins(function(st)
+            if st.changed and #st.changed > 0 then
+              vim.notify('[SonarLint] Server-Analyzer geladen: ' .. table.concat(st.changed, ', ')
+                .. '\nGreift nach :LspRestart bzw. Neustart von nvim.', vim.log.levels.INFO)
+            end
+          end)
+        end, 3000)
+      end
 
       -- === SonarQube Debug-Werkzeuge (schrittweise Diagnose) ===
       -- Schritt 1: Debug-Logging an + SonarLint-Client neu starten
@@ -2103,6 +2359,50 @@ require('lazy').setup({
           end
         end
         return info, err
+      end
+      -- Blame immer gegen HEAD, nicht gegen die Hunk-Base (<leader>hb, <leader>tb). hO/sDo/hC/qh
+      -- setzen per change_base den Merge-Base bzw. <commit>~1; gemessen 2026-11-05: jede im Branch
+      -- committete Zeile zeigte dann "Not Committed Yet" statt ihres Commits. Zwei Stellen:
+      -- 1. get_blame kuerzt ab: Zeile liegt in einem Hunk -> "Not Committed Yet", ohne git zu
+      --    fragen. Die Hunks gelten aber gegen die Base, nicht gegen HEAD -> bei gesetzter Base
+      --    ohne Abkuerzung, immer git blame.
+      -- 2. run_blame reicht die Base als Revision an `git blame --contents -` weiter -> stattdessen
+      --    HEAD. Dateien, die es in der Base noch nicht gab (object_name = nil, s.o.), blamed
+      --    gitsigns sonst gar nicht -- die gehen ueber HEAD, sofern sie dort schon committet sind.
+      -- Nur fuer echte Dateien (Inhalt wird mitgeschickt); Revisions-Buffer (Gitsigns show)
+      -- behalten ihre Revision.
+      local CacheEntry = require('gitsigns.cache').CacheEntry
+      local orig_get_blame = CacheEntry.get_blame
+      CacheEntry.get_blame = function(self, lnum, blame_opts)
+        if not self.git_obj.revision or vim.bo[self.bufnr].buftype ~= '' then
+          return orig_get_blame(self, lnum, blame_opts)
+        end
+        local blame = self.blame
+        if not blame or not self:blame_valid(lnum) then
+          blame = blame or { entries = {} }
+          local b, commits, full = self:run_blame(lnum, blame_opts)
+          self.commits = vim.tbl_extend('force', self.commits or {}, commits)
+          if lnum and not full then
+            blame.entries[lnum] = b[lnum]
+          else
+            blame.entries = b
+          end
+          self.blame = blame
+        end
+        return blame.entries[lnum]
+      end
+      local Obj = require('gitsigns.git').Obj
+      local orig_run_blame = Obj.run_blame
+      Obj.run_blame = function(self, contents, lnum, revision, blame_opts)
+        if not contents or not revision then
+          return orig_run_blame(self, contents, lnum, revision, blame_opts)
+        end
+        local obj = self
+        if not self.object_name and self.relpath then
+          local _, _, code = self.repo:command({ 'cat-file', '-e', 'HEAD:' .. self.relpath }, { ignore_error = true })
+          if code == 0 then obj = setmetatable({ object_name = 'HEAD' }, { __index = self }) end
+        end
+        return orig_run_blame(obj, contents, lnum, nil, blame_opts)
       end
       require('gitsigns').setup(opts)
     end,
@@ -2725,7 +3025,15 @@ require('lazy').setup({
         end)
 
         local active = dirty_profile()
-        local entries = {}
+        local total = 0
+        for _, line in ipairs(raw) do
+          if is_code_file((line or ''):gsub('%s+$', '')) then total = total + 1 end
+        end
+        local entries = { {
+          name = dirty.ALL,
+          display = string.format('%s %-14s %4d geaenderte Datei(en)  (Backend + Frontend + ...)',
+            (dirty.ALL == active) and '*' or ' ', dirty.ALL, total),
+        } }
         for _, name in ipairs(order) do
           table.insert(entries, {
             name = name,
@@ -2766,7 +3074,13 @@ require('lazy').setup({
       -- <leader>sDo — [O]pen all dirty: laedt alle Branch-geaenderten Dateien des aktiven Profils
       -- als echte Buffer. Noetig, weil SonarLint/eslint nur offene Buffer analysieren und
       -- badd/bufload keine FileType-Events feuern (kein LSP-Attach).
-      vim.keymap.set('n', '<leader>sDo', function()
+      -- base_override (sDO): statt vim.g.project_git_base gegen diesen Stand messen. Die Variable wird
+      -- nur fuer get_dirty_files und den hO/qh-Aufruf (beide synchron) umgebogen und danach
+      -- zurueckgesetzt -- wie hC es mit build_branch_hunk_qflist macht.
+      local function open_dirty_with_hunks(base_override)
+        local saved = vim.g.project_git_base
+        if base_override then vim.g.project_git_base = base_override end
+        local ok, err = pcall(function()
         local profile = dirty_profile()
         local files, base = get_dirty_files(profile)
         if not files then return end
@@ -2786,7 +3100,110 @@ require('lazy').setup({
         vim.notify(string.format(
           '%d/%d %s-Dateien geladen (vs %s).\nLSP analysiert jetzt - je nach Menge 1-3 Min warten, dann sDb/sDS',
           opened, #files, profile, base), vim.log.levels.INFO, { timeout = 8000 })
-      end, { desc = '[S]earch [D]irty: [O]pen all (Dateien des aktiven Profils in Buffer laden)' })
+
+        -- Danach hO: Gutter + Quickfix mit allen Branch-Hunks (wie sDC -> hC). Frueher stand die
+        -- gitsigns-Base nur zufaellig noch auf dem Branch; seit bD sie zuruecksetzt, muss sDo sie setzen.
+        local ho = vim.fn.maparg('<leader>hO', 'n', false, true)
+        if type(ho) ~= 'table' or not ho.callback then return end
+        ho.callback()
+        -- Nachzuegler wie bei hC: gitsigns haengt sich an die eben geladenen Buffer verzoegert an;
+        -- wer die Base vor dem change_base gelesen hat, bleibt auf HEAD (keine Zeichen). Nachziehen,
+        -- solange niemand die Base inzwischen anders gestellt hat (hB, hC).
+        local gs_base = require('gitsigns.config').config.base
+        for _, ms in ipairs({ 1500, 4000, 8000 }) do
+          vim.defer_fn(function()
+            if require('gitsigns.config').config.base ~= gs_base then return end
+            local ok_c, cache = pcall(function() return require('gitsigns.cache').cache end)
+            if not ok_c then return end
+            for _, bc in pairs(cache) do
+              if bc.git_obj and bc.git_obj.revision ~= gs_base then
+                pcall(require('gitsigns').change_base, gs_base, true)
+                return
+              end
+            end
+          end, ms)
+        end
+        end)
+        vim.g.project_git_base = saved
+        if not ok then
+          vim.notify('sDo: ' .. tostring(err), vim.log.levels.ERROR)
+        end
+      end
+
+      vim.keymap.set('n', '<leader>sDo', function() open_dirty_with_hunks(nil) end,
+        { desc = '[S]earch [D]irty: [O]pen all + alle Branch-Hunks (wie hO: Gutter + Quickfix)' })
+
+      -- <leader>sDO — wie sDo, aber gegen einen STAND VOR einem Pull/Merge/Rebase/Reset (Reflog).
+      -- Fall: auf develop "git pull" -> was kam rein? sDo misst gegen origin/develop, das ist nach dem
+      -- Pull gleich HEAD -> leer. Die richtige Vergleichsbasis ist der Stand davor: im Reflog ist jeder
+      -- HEAD-Schritt mit altem und neuem Commit vermerkt (HEAD@{1} = vor dem letzten Schritt).
+      -- Picker zeigt die Schritte, Auswahl = "alles seit davor" (auch aeltere Pulls: dann alle Pulls
+      -- seitdem zusammen). Eigene Eingabe moeglich (Hash, Tag, HEAD~5, ORIG_HEAD ...).
+      -- Ticket-Sicht (DCSRE-nr, auch laengst in develop) ist NICHT hier, sondern <leader>sDH.
+      vim.keymap.set('n', '<leader>sDO', function()
+        local cwd = vim.fn.getcwd()
+        local function git(args)
+          local r = vim.system(vim.list_extend({ 'git', '-C', cwd, '-c', 'core.quotepath=false' }, args), { text = true }):wait()
+          return r.code == 0 and (r.stdout or '') or nil
+        end
+        local out = git({ 'reflog', '-n', '60', '--date=relative', '--format=%H%x09%gd%x09%gs' })
+        if not out then
+          vim.notify('git reflog fehlgeschlagen', vim.log.levels.ERROR)
+          return
+        end
+        local steps = {}
+        for line in out:gmatch('[^\n]+') do
+          local sha, gd, subject = line:match('^(%x+)\t([^\t]*)\t(.*)$')
+          if sha then table.insert(steps, { sha = sha, gd = gd, subject = subject }) end
+        end
+
+        local head = vim.trim(git({ 'rev-parse', 'HEAD' }) or '')
+        local items = {}
+        for i, s in ipairs(steps) do
+          local prev = steps[i + 1]
+          local kind = s.subject:match('^(%a+)')
+          -- Nur Schritte, die fremden Stand hereinholen; eigene Commits/Checkouts sind Rauschen
+          if prev and prev.sha ~= s.sha and (kind == 'pull' or kind == 'merge' or kind == 'rebase' or kind == 'reset') then
+            local n = vim.trim(git({ 'rev-list', '--count', prev.sha .. '..' .. head }) or '?')
+            local nf = 0
+            for _ in (git({ 'diff', '--name-only', prev.sha, head }) or ''):gmatch('[^\n]+') do nf = nf + 1 end
+            table.insert(items, {
+              ref = prev.sha,
+              label = string.format('vor %-28s %-32s -> seitdem %s Commit(s), %d Datei(en)',
+                (s.gd:match('{(.*)}') or s.gd), s.subject:sub(1, 32), n, nf),
+            })
+          end
+          if #items >= 15 then break end
+        end
+        table.insert(items, { ref = nil, label = 'Eigener Stand eingeben (Hash, Tag, HEAD~5, ORIG_HEAD ...)' })
+
+        local function run(ref)
+          local full = vim.trim(git({ 'rev-parse', '--verify', '--quiet', ref .. '^{commit}' }) or '')
+          if full == '' then
+            vim.notify('Unbekannter Stand: ' .. ref, vim.log.levels.ERROR)
+            return
+          end
+          if vim.system({ 'git', '-C', cwd, 'merge-base', '--is-ancestor', full, 'HEAD' }):wait().code ~= 0 then
+            vim.notify(string.format('%s ist kein Vorgaenger von HEAD -- gemessen wird ab dem gemeinsamen Vorfahren (merge-base)', ref:sub(1, 12)),
+              vim.log.levels.WARN, { timeout = 8000 })
+          end
+          open_dirty_with_hunks(full)
+        end
+
+        vim.ui.select(items, {
+          prompt = 'Gegen welchen Stand? (Was kam seitdem rein)',
+          format_item = function(it) return it.label end,
+        }, function(choice)
+          if not choice then return end
+          if choice.ref then
+            run(choice.ref)
+          else
+            vim.ui.input({ prompt = 'Stand (Hash/Tag/Ref): ', default = 'ORIG_HEAD' }, function(inp)
+              if inp and vim.trim(inp) ~= '' then run(vim.trim(inp)) end
+            end)
+          end
+        end)
+      end, { desc = '[S]earch [D]irty: [O]pen gegen Stand VOR Pull/Merge (Reflog) -> Dateien + Hunks seitdem' })
 
       -- <leader>sDc — [C]ommits: Picker ueber die Commits des Branches (vs Base). Tab markiert
       -- mehrere, Enter laedt GENAU die dort angefassten Dateien als Buffer. Der Schnitt entlang
@@ -3119,6 +3536,160 @@ require('lazy').setup({
         end
       end, { desc = '[S]earch [D]irty: [C]ommit-Hashes eingeben -> Dateien laden + Hunks (wie hC)' })
 
+      -- <leader>sDH — [H]istorie eines Tickets: alle Commits mit "<Projekt>-<nr>" in der Message, auch
+      -- wenn die Story laengst in develop gemergt ist (dann findet sDo nichts mehr: kein Diff, keine
+      -- Hunks). Gezeigt wird NUR, was heute noch aus diesen Commits stammt: git blame je Datei, Zeilen
+      -- dieser Commits -> Quickfix (]q/[q) + gruene Zeichen links. Spaeter ueberschriebene oder
+      -- geloeschte Zeilen fehlen bewusst. Leere Eingabe = Liste aller Tickets der Historie.
+      local ticket_ns = vim.api.nvim_create_namespace('ticket_hunks')
+
+      local function ticket_git(cwd, args)
+        local r = vim.system(vim.list_extend({ 'git', '-C', cwd, '-c', 'core.quotepath=false' }, args), { text = true }):wait()
+        return r.code == 0 and (r.stdout or '') or nil
+      end
+
+      -- Commit-Historie fuer die Suche: eigener Stand plus Base (dort liegen die gemergten Stories)
+      local function ticket_log(cwd, extra)
+        local base = vim.g.project_git_base or 'origin/develop'
+        return ticket_git(cwd, vim.list_extend({ 'log', 'HEAD', base, '--no-merges' }, extra))
+          or ticket_git(cwd, vim.list_extend({ 'log', 'HEAD', '--no-merges' }, extra))
+      end
+
+      local function ticket_hunks(nr)
+        local cwd = vim.fn.getcwd()
+        local tag = (vim.g.project_name or 'DCSRE') .. '-' .. nr
+        -- ([^0-9]|$): DCSRE-12 darf nicht DCSRE-120 treffen
+        local log = ticket_log(cwd, { '-E', '-i', '--grep=' .. tag .. '([^0-9]|$)', '--format=%H%x09%h%x09%s' })
+        if not log then
+          vim.notify('git log fehlgeschlagen', vim.log.levels.ERROR)
+          return
+        end
+        local commits, by_sha, outside = {}, {}, 0
+        for line in log:gmatch('[^\n]+') do
+          local sha, short, subject = line:match('^(%x+)\t(%x+)\t(.*)$')
+          if sha then
+            -- Nur Commits im eigenen Stand haben Zeilen im Arbeitsbaum
+            if vim.system({ 'git', '-C', cwd, 'merge-base', '--is-ancestor', sha, 'HEAD' }):wait().code == 0 then
+              local c = { sha = sha, short = short, subject = subject }
+              table.insert(commits, c)
+              by_sha[sha] = c
+            else
+              outside = outside + 1
+            end
+          end
+        end
+        if #commits == 0 then
+          vim.notify(string.format('Keine Commits mit %s in deinem Stand%s', tag,
+            outside > 0 and string.format(' (%d nur in der Base -- erst develop reinholen)', outside) or ''), vim.log.levels.WARN)
+          return
+        end
+
+        local seen, rels = {}, {}
+        for _, c in ipairs(commits) do
+          for rel in (ticket_git(cwd, { 'show', '--name-only', '--format=', c.sha }) or ''):gmatch('[^\n]+') do
+            if not seen[rel] and vim.fn.filereadable(cwd .. '/' .. rel) == 1 then
+              seen[rel] = true
+              table.insert(rels, rel)
+            end
+          end
+        end
+
+        -- blame parallel starten, dann einsammeln
+        local jobs = {}
+        for _, rel in ipairs(rels) do
+          table.insert(jobs, { rel = rel, job = vim.system({ 'git', '-C', cwd, 'blame', '--porcelain', '--', rel }, { text = true }) })
+        end
+        local items, marks = {}, {}
+        for _, j in ipairs(jobs) do
+          local r = j.job:wait()
+          local owned = {} -- { lnum, commit } in Zeilenfolge
+          for line in (r.stdout or ''):gmatch('[^\n]+') do
+            local sha, final = line:match('^(%x+) %d+ (%d+)')
+            if sha and #sha == 40 and by_sha[sha] then
+              table.insert(owned, { lnum = tonumber(final), c = by_sha[sha] })
+            end
+          end
+          if #owned > 0 then
+            table.sort(owned, function(a, b) return a.lnum < b.lnum end)
+            local abs = vim.fn.fnamemodify(cwd .. '/' .. j.rel, ':p')
+            local text = vim.fn.readfile(abs)
+            marks[abs] = owned
+            -- zusammenhaengende Zeilen desselben Commits = ein Hunk
+            local i = 1
+            while i <= #owned do
+              local s, k = owned[i], i
+              while owned[k + 1] and owned[k + 1].lnum == owned[k].lnum + 1 and owned[k + 1].c == s.c do k = k + 1 end
+              table.insert(items, {
+                filename = abs, lnum = s.lnum, end_lnum = owned[k].lnum,
+                text = string.format('%s %s | %s', s.c.short, s.c.subject:sub(1, 50), vim.trim(text[s.lnum] or '')),
+              })
+              i = k + 1
+            end
+          end
+        end
+        if #items == 0 then
+          vim.notify(string.format('%d Commit(s) mit %s, aber keine Zeile stammt heute noch daraus', #commits, tag), vim.log.levels.WARN)
+          return
+        end
+
+        -- Laden wie sDo/sDC ('silent edit', damit LSP attacht), dann Zeichen setzen
+        local original = vim.api.nvim_get_current_buf()
+        for _, b in ipairs(vim.api.nvim_list_bufs()) do
+          pcall(vim.api.nvim_buf_clear_namespace, b, ticket_ns, 0, -1)
+        end
+        for abs, owned in pairs(marks) do
+          if pcall(vim.cmd, 'silent edit ' .. vim.fn.fnameescape(abs)) then
+            local b = vim.api.nvim_get_current_buf()
+            for _, o in ipairs(owned) do
+              pcall(vim.api.nvim_buf_set_extmark, b, ticket_ns, o.lnum - 1, 0, { sign_text = '▍', sign_hl_group = 'DiagnosticOk', priority = 20 })
+            end
+          end
+        end
+        if vim.api.nvim_buf_is_valid(original) and vim.api.nvim_buf_get_name(original) ~= '' then
+          vim.api.nvim_set_current_buf(original)
+        end
+
+        vim.fn.setqflist({}, ' ', { title = string.format('Ticket-Hunks %s (%d Commits)', tag, #commits), items = items })
+        vim.cmd('botright copen')
+        local n = 0
+        for _ in pairs(marks) do n = n + 1 end
+        vim.notify(string.format('%s: %d Commit(s), %d Datei(en), %d Hunk(s)%s', tag, #commits, n, #items,
+          outside > 0 and string.format('\n%d weitere Commit(s) nur in der Base, nicht in deinem Stand', outside) or ''),
+          vim.log.levels.INFO, { timeout = 8000 })
+      end
+
+      local function ticket_picker()
+        local prefix = (vim.g.project_name or 'DCSRE') .. '-'
+        local log = ticket_log(vim.fn.getcwd(), { '--format=%ct%x09%s' }) or ''
+        local tickets = {}
+        for line in log:gmatch('[^\n]+') do
+          local ts, subject = line:match('^(%d+)\t(.*)$')
+          for nr in (subject or ''):upper():gmatch(vim.pesc(prefix:upper()) .. '(%d+)') do
+            local t = tickets[nr] or { nr = nr, n = 0, last = 0 }
+            t.n, t.last = t.n + 1, math.max(t.last, tonumber(ts))
+            tickets[nr] = t
+          end
+        end
+        local list = vim.tbl_values(tickets)
+        table.sort(list, function(a, b) return tonumber(a.nr) > tonumber(b.nr) end)
+        vim.ui.select(list, {
+          prompt = 'Ticket waehlen',
+          format_item = function(t)
+            return string.format('%s%-6s %3d Commit(s), zuletzt %s', prefix, t.nr, t.n, os.date('%d.%m.%y', t.last))
+          end,
+        }, function(t)
+          if t then ticket_hunks(t.nr) end
+        end)
+      end
+
+      vim.keymap.set('n', '<leader>sDH', function()
+        vim.ui.input({ prompt = 'Ticket (z.B. 12 oder DCSRE-12, leer = Liste): ' }, function(inp)
+          if inp == nil then return end
+          local nr = inp:match('(%d+)')
+          if nr then ticket_hunks(nr) else ticket_picker() end
+        end)
+      end, { desc = '[S]earch [D]irty [H]istorie: Ticket-Nr -> nur Zeilen aus dessen Commits (auch gemergt) -> Quickfix + Zeichen' })
+
       -- Gemeinsame Basis fuer sDb/sDS: Diagnostics NUR in Branch-geaenderten Dateien des aktiven Profils.
       -- opts.source_filter: nil = alle Quellen | Funktion(source) -> bool (z.B. nur SonarQube)
       -- opts.severity: nil = alle Stufen | vim.diagnostic.severity.X (exakte Stufe, wie sW/sE)
@@ -3216,15 +3787,31 @@ require('lazy').setup({
         dirty_diagnostics({ label = 'Hints', severity = vim.diagnostic.severity.HINT })
       end, { desc = '[S]earch [D]iagnostics: dirty files, [H]ints only' })
 
-      -- <leader>sDS — NUR SonarQube-Diagnostics (Error/Warning/Info/Hint) im aktiven Profil
+      -- <leader>sDS / sDA / sDP — Sonar so, wie die Pipeline es meldet (shared/sonar_scope.lua).
+      -- Ein Tastendruck: Umfang (Branch inkl. uncommittet/untracked) laden, Build mit dem Pipeline-SDK
+      -- und SonarLint mit den Server-Analyzern abwarten, dann Picker. Dieselbe Logik nutzt der Harvest
+      -- (sDr, /_sonar, /_TDD_polish). Im Picker: <C-t> = nur eigene Hunks <-> ganze Dateien.
       vim.keymap.set('n', '<leader>sDS', function()
-        dirty_diagnostics({
-          label = 'SonarQube',
-          source_filter = function(source)
-            return source:lower():find('sonar', 1, true) ~= nil
-          end,
-        })
-      end, { desc = '[S]earch [D]iagnostics: dirty files, [S]onarQube only' })
+        require('shared.sonar_scope').pick('gate')
+      end, { desc = '[S]earch [D]irty [S]onar: was die Pipeline meldet (GATE, eigene Hunks)' })
+
+      -- sDSr/sDSm wie riAr/riAm: Lauf still im Hintergrund, Stand/Ergebnis im Float (Owner-Wunsch 2026-12-11:
+      -- die sDS-Meldungen waren weg, bevor er hingesehen hat). Achtung: sDS wartet jetzt timeoutlen ab.
+      vim.keymap.set('n', '<leader>sDSr', function()
+        require('shared.sonar_scope').pick('gate', { silent = true })
+      end, { desc = '[S]earch [D]irty [S]onar [r]un: GATE still im Hintergrund, Ergebnis mit sDSm' })
+
+      vim.keymap.set('n', '<leader>sDSm', function()
+        require('shared.sonar_scope').monitor()
+      end, { desc = '[S]earch [D]irty [S]onar [m]onitor: Stand/Ergebnis des letzten Laufs (Float)' })
+
+      vim.keymap.set('n', '<leader>sDA', function()
+        require('shared.sonar_scope').pick('all')
+      end, { desc = '[S]earch [D]irty [A]lles: GATE + EXTRA (OmniSharp-Hints usw.), eigene Hunks' })
+
+      vim.keymap.set('n', '<leader>sDP', function()
+        require('shared.sonar_scope').server_pr()
+      end, { desc = '[S]earch [D]irty [P]R: Funde des eigenen PRs vom Sonar-Server -> Quickfix' })
 
       -- <leader>sDr — [R]un Harvest: sonar_harvest.ps1 headless im HINTERGRUND.
       --
@@ -3253,7 +3840,9 @@ require('lazy').setup({
           return
         end
 
-        local profile = vim.g.dirty_profile or 'Backend'
+        -- -ScopeFilter ist ein Pfad-Teilstring im Harvest-Skript; "Alle" kennt es nicht -> wie bisher Backend
+        local profile = dirty_profile()
+        if profile == dirty.ALL then profile = 'Backend' end
         local base = vim.g.project_git_base or 'origin/develop'
         local out = vim.fn.stdpath('cache') .. '/sonar_harvest_findings.txt'
         local out_win = out:gsub('/', '\\')
@@ -3302,7 +3891,8 @@ require('lazy').setup({
                 local f, l, c, sev, src, dcode, msg =
                   line:match('^(.-)|(%d+)|(%d+)|(.-)|(.-)|(.-)|(.*)$')
                 if f then
-                  if src:lower():find('sonar', 1, true) then sonar_count = sonar_count + 1 end
+                  -- GATE = source sonarqube/roslyn-build (was die Pipeline meldet), Rest = EXTRA
+                  if require('shared.sonar_scope').klass(src) == 'GATE' then sonar_count = sonar_count + 1 end
                   -- bufadd() VOR setqflist(): sonst bleibt bufnr=0 und :cc springt
                   -- den Eintrag nicht an (derselbe Grund wie in git.lua build_branch_hunk_qflist).
                   local abs = root .. '\\' .. f:gsub('/', '\\')
@@ -3328,7 +3918,7 @@ require('lazy').setup({
               items = qf,
             })
             vim.notify(string.format(
-              '%d Findings (%d davon SonarQube) nach %ds.\n]q / [q = durchnavigieren (dateiuebergreifend)\n:copen = Liste anzeigen',
+              '%d Findings (%d davon GATE = meldet auch die Pipeline) nach %ds.\n]q / [q = durchnavigieren (dateiuebergreifend)\n:copen = Liste anzeigen',
               #qf, sonar_count, elapsed), vim.log.levels.INFO,
               { title = 'Sonar-Harvest fertig', timeout = 12000 })
           end),
@@ -4137,13 +4727,27 @@ require('lazy').setup({
           -- grI - wie gri, aber OHNE Tests: bei einem Interface die echte Implementierung statt
           -- der Test-Fakes daneben (gemessen: Interface-Methode hatte 2 Treffer, einer davon ein
           -- Fake in *IntegrationTests.cs). Bleibt EINE Implementierung uebrig, springt grI direkt hin.
-          map('grI', function()
+          -- Kein Server im Buffer kennt "Implementierung" (Angular-Templates: angularls/html/cssls) ->
+          -- statt der Fehlermeldung "server does not support textDocument/implementation" zur
+          -- Definition springen; im Template ist das die Komponente bzw. das Feld im .ts.
+          local function implementation_or_definition(fn)
+            return function()
+              if #vim.lsp.get_clients({ bufnr = event.buf, method = 'textDocument/implementation' }) == 0 then
+                vim.notify('Hier gibt es keine Implementierung -- springe zur Definition', vim.log.levels.INFO)
+                require('telescope.builtin').lsp_definitions()
+                return
+              end
+              fn()
+            end
+          end
+
+          map('grI', implementation_or_definition(function()
             goto_without_tests('textDocument/implementation', 'Implementierungen', 'gri')
-          end, '[G]oto [I]mplementation OHNE Tests (nur Produktionscode)')
+          end), '[G]oto [I]mplementation OHNE Tests (nur Produktionscode)')
 
           -- Jump to the implementation of the word under your cursor.
           --  Useful when your language has ways of declaring types without an actual implementation.
-          map('gri', require('telescope.builtin').lsp_implementations, '[G]oto [I]mplementation')
+          map('gri', implementation_or_definition(require('telescope.builtin').lsp_implementations), '[G]oto [I]mplementation')
 
           -- Jump to the definition of the word under your cursor.
           --  This is where a variable was first declared, or where a function is defined, etc.

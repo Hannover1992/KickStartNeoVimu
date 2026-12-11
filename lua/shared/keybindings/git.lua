@@ -618,6 +618,11 @@ vim.keymap.set('n', '<leader>sDf', function()
     { title = 'sDf', timeout = 12000 })
 end, { desc = '[S]earch [D]irty [F]ahrplan: Dateien in Lese-Reihenfolge -> Quickfix mit ihren Hunks' })
 
+-- <leader>gO -- [G]it [O]ld: Zeitreise in place in dieser Datei, ohne Checkout (shared/zeitreise.lua).
+-- Auch in der Diffview-Datei-Historie (<leader>gf): springt in die Fassung des Diff-Fensters.
+vim.keymap.set('n', '<leader>gO', function() require('shared.zeitreise').start() end,
+  { desc = '[G]it [O]ld: Zeitreise in place (Alt+h aelter, Alt+l neuer, q zurueck), ohne Checkout' })
+
 -- ]q / [q -- dateiuebergreifende Quickfix-Navigation mit Wrap.
 -- Das ist die eigentliche Review-Bewegung: ein Tastendruck = naechste Aenderung,
 -- egal ob sie in dieser Datei oder in der naechsten liegt. Gilt fuer JEDE
@@ -711,6 +716,53 @@ vim.keymap.set('n', '<leader>rC', function()
   vim.fn.jobstart(cmd, { detach = true })
   vim.notify('[' .. vim.g.project_name .. '] Opening PR #' .. pr_number .. ' at: ' .. relative_path, vim.log.levels.INFO)
 end, { desc = '[R]un file in PR (TFS browser, PR# from register P)' })
+
+-- <leader>gP: PR-Nummer des ausgecheckten Branches finden → Clipboard (+ Register p fuer rC) → Browser.
+-- Warum: Neogit/git kennen keine PR-Nummer, die gibt es nur auf dem Server. Quelle ist Sonar
+-- (dieselbe Abfrage wie sDP: project_pull_requests/list, p.branch == HEAD-Branch, p.key = Azure-PR-Nummer).
+-- Grenze: findet den PR erst, wenn die PR-Pipeline mindestens einmal gelaufen ist; ohne VPN Fehler nach ~15 s.
+-- Asynchron, blockiert Neovim nicht. (2026-12-09)
+vim.keymap.set('n', '<leader>gP', function()
+  local sonar = require('shared.sonar_scope')
+  local parts = sonar.PROJECTS[vim.g.project_name]
+  if not parts or not vim.g.project_pr_url then
+    return vim.notify('gP: kein Sonar-Projekt/PR-URL fuer ' .. tostring(vim.g.project_name), vim.log.levels.WARN)
+  end
+  local root = vim.g.project_root_windows or vim.fn.getcwd()
+  local res = vim.system({ 'git', '-C', root, 'rev-parse', '--abbrev-ref', 'HEAD' }, { text = true }):wait()
+  local branch = vim.trim(res.stdout or '')
+  if branch == '' or branch == 'HEAD' then
+    return vim.notify('gP: kein Branch ausgecheckt (detached HEAD)', vim.log.levels.WARN)
+  end
+  vim.notify('gP: suche PR fuer ' .. branch .. ' …', vim.log.levels.INFO)
+  local idx = 0
+  local function try_next()
+    idx = idx + 1
+    local part = parts[idx]
+    if not part then
+      return vim.notify('gP: kein PR-Lauf fuer ' .. branch .. ' bei Sonar (Pipeline noch nicht gelaufen?)', vim.log.levels.WARN)
+    end
+    sonar.api_get_async('/api/project_pull_requests/list?project=' .. part.key, function(data, err)
+      if not data then
+        return vim.notify('gP: ' .. tostring(err), vim.log.levels.ERROR)
+      end
+      for _, p in ipairs(data.pullRequests or {}) do
+        if p.branch == branch then
+          local nr = tostring(p.key)
+          local url = string.format((vim.g.project_pr_url:gsub('%?path=%%s$', '')), nr)
+          vim.fn.setreg('+', nr)
+          vim.fn.setreg('p', nr)
+          local cmd = string.format([[powershell.exe -Command "Start-Process 'C:\Program Files\Google\Chrome\Application\chrome.exe' -ArgumentList '--new-window', '%s'"]], url)
+          vim.fn.jobstart(cmd, { detach = true })
+          return vim.notify(string.format('PR #%s  (%s)\nim Clipboard + Register p, Browser oeffnet', nr, p.title or branch),
+            vim.log.levels.INFO, { title = 'gP', timeout = 10000 })
+        end
+      end
+      try_next()
+    end)
+  end
+  try_next()
+end, { desc = '[G]it [P]R-Nummer → Clipboard + Browser (via Sonar)' })
 
 -- Git Push (Windows PowerShell - VPN requirement)
 vim.keymap.set('n', '<leader>rp', function()

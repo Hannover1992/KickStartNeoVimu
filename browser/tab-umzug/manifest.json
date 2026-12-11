@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "Tab-Umzug",
+  "version": "1.0.0",
+  "description": "Markierte Tabs, Gruppe oder ganzes Fenster per Tastatur in ein beliebiges anderes Chrome-Fenster verschieben.",
+  "permissions": ["tabs", "tabGroups"],
+  "action": {
+    "default_title": "Tab-Umzug (Alt+Shift+M)",
+    "default_popup": "popup.html"
+  },
+  "commands": {
+    "_execute_action": {
+      "suggested_key": { "default": "Alt+Shift+M" },
+      "description": "Tab-Umzug oeffnen"
+    }
+  }
+}
